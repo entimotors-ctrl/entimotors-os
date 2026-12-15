@@ -859,6 +859,17 @@ async function prepararModoNube(session) {
     });
   }
   syncMotor.onCambio((ev) => { if (ev.tipo === "rpc-ok" && ev.datos?.rpc === "enviar_mensaje" && ev.datos.resultado?.id) recibirAviso({ e: "mensajes", id: ev.datos.resultado.id }); });
+  // 3.17.0: una decisión de trabajo rápido que esperaba la red ya llegó → bajar el trabajo, la venta y su ingreso (si no, la tarjeta volvería
+  // a ofrecer «Recibí el dinero» con datos viejos y la caja no tendría el ingreso hasta la próxima descarga)
+  syncMotor.onCambio((ev) => {
+    if (ev.tipo === "rpc-ok" && RPC_DECIDIR_TRABAJO.includes(ev.datos?.rpc)) trasDecisionEnviada(ev.datos.op_id).catch((e) => console.warn("[3.17] trabajo rápido enviado: no se pudo poner al día la pantalla", e));
+  });
+  // 3.17: una entrada de mercancía que esperaba la señal ya llegó → bajar la existencia de la nube (el «+N pendiente» se va)
+  syncMotor.onCambio((ev) => { if ((ev.tipo === "rpc-ok" && RPC_CITAS_MEC.includes(ev.datos?.rpc)) || (ev.tipo === "rechazada" && ev.datos?.entidad === "citas" && esMecanicoCuenta())) trasCitaMecEnviada().catch((e) => console.warn("[3.17.1] cita enviada: no se pudo poner al día la pantalla", e)); });
+  syncMotor.onCambio((ev) => { if (ev.tipo === "rpc-ok" && ev.datos?.rpc === "agregar_foto_taller") alConfirmarFoto(ev.datos.resultado); });
+  // el trabajo rápido ya existe en la nube → su foto, que lo esperaba, puede subir
+  syncMotor.onCambio((ev) => { if (ev.tipo === "rpc-ok" && ev.datos?.rpc === "registrar_trabajo_rapido") flushFotosPendientes(); });
+  syncMotor.onCambio((ev) => { if (ev.tipo === "rpc-ok" && ev.datos?.rpc === "registrar_entrada_stock") trasEntradaEnviada().catch((e) => console.warn("[3.17] entrada enviada: no se pudo poner al día la pantalla", e)); });
   /* Bootstrap (SYNC-5 sección 10): con cursor vacío, pull() pagina desde el principio. Si no hay red, sigue igual — arrancar() reintentará.
      3.15 (Bloque 7) · ARRANQUE EN CALIENTE DEL TALLER: si ESTE dispositivo ya completó la descarga inicial en una sesión anterior, la app se
      pinta con lo que ya tiene guardado y la puesta al día corre en segundo plano, en el MISMO orden de siempre (descarga → ciclo del motor
@@ -889,49 +900,231 @@ async function prepararModoNube(session) {
       if (currentOrderId != null) openOrder(currentOrderId);
       if (document.getElementById("view-mi-trabajo")?.classList.contains("active")) renderMiTrabajo();
     });
-    // SYNC-6 sección 11: fotos tomadas sin conexión, encoladas en bd.blobs — se reintentan al volver la red.
-    window.addEventListener("online", () => { flushFotosPendientes(); });
-    flushFotosPendientes();
   }
+  // SYNC-6 sección 11 (3.17.1: también en el Taller): fotos tomadas sin conexión, en bd.blobs — se reintentan al abrir y al volver la red.
+  flushFotosPendientes();
 }
 
-/** Sube las fotos de órdenes que quedaron pendientes en bd.blobs (offline). Nunca lanza: mejor esfuerzo. */
-async function flushFotosPendientes() {
-  if (!syncBd || !esMecanicoCuenta() || !window.SyncFotos || !window.ENTIMOTORS_SUPABASE) return;
+/** Sube las fotos que quedaron pendientes en bd.blobs (sin señal): evidencia del mecánico, foto de su trabajo rápido y, desde 3.17.1, las de
+    avance y presupuesto del Taller. Nunca lanza: mejor esfuerzo. Una pasada a la vez; quien llega a media pasada pide otra al terminar. */
+let fotosEnCurso = null, fotosOtraVez = false, fotosReintento = null;
+function flushFotosPendientes() {
+  if (fotosEnCurso) { fotosOtraVez = true; return fotosEnCurso; }
+  fotosEnCurso = (async () => {
+    let r;
+    do { fotosOtraVez = false; r = await subirFotosUnaVez(); } while (fotosOtraVez);
+    clearTimeout(fotosReintento);
+    if (r && r.pendientes && r.detenido !== "auth" && isOnline()) fotosReintento = setTimeout(flushFotosPendientes, 30000);   // su espera creciente la lleva la cola
+    return r;
+  })().finally(() => { fotosEnCurso = null; });
+  return fotosEnCurso;
+}
+window.addEventListener("online", () => { flushFotosPendientes(); });
+async function subirFotosUnaVez() {
+  if (!syncBd || !window.SyncFotos || !window.ENTIMOTORS_SUPABASE) return null;
   try {
+    const bdFotos = syncBd;
+    if (!(await SyncFotos.pendientes(bdFotos)).length) return null;
     /* SYNC-9: mismas garantías de sesión que la cola (SYNC-8): antes de subir, el motor revalida el perfil (cuenta
        inactiva → se cierra la sesión, cero subidas) y con la sesión caducada no se sube nada. */
     const f = syncMotor ? await syncMotor.flush() : null;
-    if (f && (["auth", "cuenta-inactiva"].includes(f.omitido) || ["auth", "cuenta-inactiva", "perfil"].includes(f.detenido))) return;
-    const bdFotos = syncBd;
+    if (f && (["auth", "cuenta-inactiva"].includes(f.omitido) || ["auth", "cuenta-inactiva", "perfil"].includes(f.detenido))) return { detenido: "auth" };
     const r = await SyncFotos.procesarCola({
       bd: bdFotos, baseUrl: window.ENTIMOTORS_SUPABASE.url, anonKey: window.ENTIMOTORS_SUPABASE.anonKey,
       bucket: "entimotors-taller",
       obtenerToken: () => { const s = SupabaseCliente.sesion(); return s ? s.access_token : null; },
       refrescar: renovarSesionNube,
-      /* Ligar la foto a su orden: UNA operación solo-agregar por el outbox (dependencias, reintentos, pausa por sesión y
+      // 3.17.1: la foto de un trabajo rápido espera a que el trabajo salga de la cola (antes no existe en la nube y sería un rechazo)
+      opPendiente: async (opId) => (await bdFotos.outbox.todos()).some((o) => o.op_id === opId),
+      /* Ligar la foto: UNA operación solo-agregar por el outbox (dependencias, reintentos, pausa por sesión y
          «⚠ Por revisar» de SYNC-8), con op_id = operation_id de la foto → un reintento o un cierre a mitad nunca la
          duplica. Se llama ANTES de borrar el blob (sync-fotos.js) y la caché local la muestra ya; la nube confirma. */
       alSubirUna: async (path, registro) => {
+        const { destino, uid } = registro, p_device = await bdFotos.deviceId();
         const yaEnCola = (await bdFotos.outbox.todos()).some((o) => o.op_id === registro.operation_id);
         if (!yaEnCola) {
-          await syncMotor.encolarRpc("agregar_foto_orden", { p_orden_id: registro.uid, p_path: path, p_device: await bdFotos.deviceId() },
-            { entidad: "ordenes", uid: registro.uid, op_id: registro.operation_id });
+          const [rpc, params] = destino === "trabajo_rapido" ? ["agregar_foto_trabajo_rapido", { p_id: uid, p_path: path, p_device }]
+            : destino === "orden" ? ["agregar_foto_orden", { p_orden_id: uid, p_path: path, p_device }]
+            : ["agregar_foto_taller", { p_orden_id: uid, p_path: path, p_destino: destino, p_device }];
+          await syncMotor.encolarRpc(rpc, params, { entidad: registro.entidad, uid, op_id: registro.operation_id });
         }
-        const localId = await bdFotos.mapa.localDe(registro.uid);
+        if (registro.migrada) return;   // foto vieja: su copia sigue en la orden hasta que el servidor confirme (trasFotoLigada)
+        const localId = await bdFotos.mapa.localDe(uid);
         if (localId == null) return;
-        await bdFotos.transaccion(["ordenes"], "readwrite", async (t) => {
-          const o = await t.get("ordenes", localId);
-          if (o && !(o.fotos || []).includes(path)) { o.fotos = (o.fotos || []).concat([path]); await t.put("ordenes", o); }
+        await bdFotos.transaccion([registro.entidad], "readwrite", async (t) => {
+          const o = await t.get(registro.entidad, localId);
+          if (!o) return;
+          if (destino === "trabajo_rapido") o.fotoPath = path;
+          else if (destino !== "orden") FotosMigrar.agregarNube(o, destino, path);
+          else if (!(o.fotos || []).includes(path)) o.fotos = (o.fotos || []).concat([path]);
+          await t.put(registro.entidad, o);
         });
-        if (currentOrderId === localId) openOrder(localId);
+        if (destino === "orden" && currentOrderId === localId && document.getElementById("view-detalle")?.classList.contains("active")) openOrder(localId);
       },
     });
     // sin sesión válida la foto espera (no se pierde ni se rechaza): mismo aviso que la cola de SYNC-8
     if (r && r.detenido === "auth") toast("Tu sesión caducó: vuelve a iniciar sesión para sincronizar. Lo pendiente se conserva en este dispositivo.", "off");
-    if (r && (r.subidas || r.rechazadas)) programarChipNube();
-  } catch (e) { /* mejor esfuerzo: se reintenta en el próximo "online" o la próxima foto */ }
+    if (r && (r.subidas || r.rechazadas)) { programarChipNube(); await repintarFotosOrden(); }
+    return r;
+  } catch (e) { return null; /* mejor esfuerzo: se reintenta en el próximo "online" o la próxima foto */ }
 }
+
+/* ================= 3.17.1 · FOTOS DEL TALLER EN LA NUBE =================
+   Con cuenta de nube, una foto nueva de la orden o del presupuesto ya no se guarda en base64 en el teléfono: se comprime, entra a la cola
+   y se ve al momento desde su Blob con la marca «Subiendo…»; al ligarse (agregar_foto_taller) llega a todos los dispositivos por
+   fotosNube / fotosPresupuestoNube. Sin cuenta de nube (desarrollo) todo sigue en el dispositivo, como siempre. */
+const fotosTallerNube = () => !!syncBd && !esMecanicoCuenta() && !!window.SyncFotos && !!window.FotosMigrar;
+const fotosEnMemoria = new Map();   // ruta → Blob de una foto tomada aquí: se ve y se comparte sin esperar a la nube
+let fotosSubiendo = [];             // [{ uid, destino, path }]: en camino desde ESTE dispositivo, todavía sin confirmar
+let fotosQuitando = new Set();      // rutas cuya orden de quitar sigue en la cola: no se pintan aunque una descarga las traiga
+async function leerFotosSubiendo() {
+  if (!fotosTallerNube()) { fotosSubiendo = []; fotosQuitando = new Set(); return; }
+  const cola = (await SyncFotos.pendientes(syncBd).catch(() => [])).filter((b) => b.entidad === "ordenes" && !b.migrada);
+  fotosSubiendo = cola.map((b) => {
+    const path = SyncFotos.rutaDe(b.destino, b.uid, b.operation_id);
+    fotosEnMemoria.set(path, b.archivo);
+    return { uid: b.uid, destino: b.destino, path };
+  });
+  // ya en Storage, pero el servidor aún no la liga: una descarga en ese momento no la trae, así que se sigue contando desde la cola
+  // (las del teléfono, con uuid versión 8 de FotosMigrar.idEstable, no: su copia local sigue en la orden)
+  const ops = (await syncBd.outbox.todos().catch(() => [])).filter((op) => op.estado !== "rejected");
+  for (const op of ops) if (op.rpc === "agregar_foto_taller" && !/-8[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$/.test(op.params.p_path)) fotosSubiendo.push({ uid: op.params.p_orden_id, destino: op.params.p_destino, path: op.params.p_path });
+  fotosQuitando = new Set(ops.filter((op) => op.rpc === "quitar_foto_taller").map((op) => op.params.p_path));
+  for (const k of fotosEnMemoria.keys()) { if (fotosEnMemoria.size <= 40) break; fotosEnMemoria.delete(k); }
+}
+const estaSubiendo = (path) => fotosSubiendo.some((f) => f.path === path);
+/** Rutas de la orden en la nube para ese destino, más las que van en camino desde este dispositivo. */
+function rutasDeFotos(o, destino) {
+  const nube = ((destino === "presupuesto" ? o.fotosPresupuestoNube : o.fotosNube) || []).filter(esRutaFoto);
+  return [...new Set([...nube, ...fotosSubiendo.filter((f) => o.uid && f.uid === o.uid && f.destino === destino).map((f) => f.path)])].filter((p) => !fotosQuitando.has(p));
+}
+const urlsFirmadas = new Map();   // ruta → { url, uid, vence }: la firma dura 1 h; repintar no vuelve a pedirla ni a descargar la imagen
+async function urlDeFoto(path) {
+  if (fotosEnMemoria.has(path)) return URL.createObjectURL(fotosEnMemoria.get(path));
+  const c = urlsFirmadas.get(path);
+  if (c && c.uid === currentUser?.uid && c.vence > Date.now()) return c.url;
+  const url = await obtenerUrlFotoFirmada(path);
+  if (url) urlsFirmadas.set(path, { url, uid: currentUser?.uid, vence: Date.now() + 50 * 60000 });
+  return url;
+}
+/** Guarda en la cola las fotos elegidas en el Taller y las empieza a subir. Una que no se pueda comprimir se queda en el teléfono, como antes. */
+async function agregarFotosTaller(ordenId, files, destino) {
+  const campo = destino === "presupuesto" ? "fotosPresupuesto" : "fotos";
+  const o = await DB.get("ordenes", ordenId);
+  if (!fotosTallerNube() || !o?.uid) {
+    const urls = await Promise.all(files.map(fotoLocal));
+    await updateOrder(ordenId, (x) => { x[campo] = (x[campo] || []).concat(urls); });
+    return;
+  }
+  for (const file of files) {
+    let blob = null;
+    try { blob = (await SyncFotos.comprimir(file)).blob; } catch (e) { /* formato raro: se queda en el teléfono */ }
+    if (blob) await SyncFotos.encolar(syncBd, { ordenUid: o.uid, blob, destino });
+    else { const url = await fileToDataUrl(file); await updateOrder(ordenId, (x) => { x[campo] = (x[campo] || []).concat([url]); }); }
+  }
+  flushFotosPendientes();
+}
+/** Repinta SOLO las fotos de la orden abierta (lo que se esté escribiendo en la pantalla no se toca). Si llega otro repintado, manda el último. */
+let turnoFotos = 0;
+async function repintarFotosOrden() {
+  if (esMecanicoCuenta() || currentOrderId == null || !document.getElementById("view-detalle")?.classList.contains("active")) return;
+  const turno = ++turnoFotos, o = await DB.get("ordenes", currentOrderId);
+  if (turno !== turnoFotos || !o || !currentOrderCache || currentOrderCache.o.id !== o.id) return;
+  for (const c of ["fotos", "fotosNube", "fotosPresupuesto", "fotosPresupuestoNube"]) currentOrderCache.o[c] = o[c];
+  await renderDetalleFotos(o);
+  const caja = document.getElementById("presupuestoFotos");
+  if (caja && turno === turnoFotos && currentOrderId === o.id) { caja.outerHTML = htmlFotosPresupuesto(o); conectarFotosPresupuesto(o); }
+}
+async function quitarFotoNube(o, destino, path) {
+  if (!esAdmin()) { bloquear("Solo el administrador quita fotos ya subidas"); return; }
+  if (!(await showConfirm("La foto deja de verse en la orden en todos los dispositivos.", { titulo: "¿Quitar la foto?", textoOk: "Quitar" }))) return;
+  await syncMotor.encolarRpc("quitar_foto_taller", { p_orden_id: o.uid, p_path: path, p_destino: destino, p_device: await syncBd.deviceId() }, { entidad: "ordenes", uid: o.uid });
+  await cambiarFotosLocal(o.id, (x) => FotosMigrar.quitarNube(x, destino, path));
+  await repintarFotosOrden();
+}
+/** Cambia en la copia local de la orden solo sus listas de fotos (nada de esto sube por el CRUD). */
+function cambiarFotosLocal(ordenId, fn) {
+  return syncBd.transaccion(["ordenes"], "readwrite", async (t) => { const x = await t.get("ordenes", ordenId); if (x) { fn(x); await t.put("ordenes", x); } });
+}
+/* El servidor confirmó una foto: si era una de las guardadas en el teléfono, se cambia su copia por la ruta (y conserva la marca «ya enviada»). */
+async function trasFotoLigada(r) {
+  if (!r?.orden_id || !r.path || !fotosTallerNube()) return;
+  const id = await syncBd.mapa.localDe(r.orden_id), o = id == null ? null : await DB.get("ordenes", id);
+  if (!o) return;
+  let vieja = null;
+  for (const f of FotosMigrar.fotosLocalesPendientes([o])) if (f.destino === r.destino && r.path.endsWith("/" + (await FotosMigrar.idEstable(f)) + ".jpg")) vieja = f.dataUrl;
+  if (vieja) {
+    const llave = r.destino === "presupuesto" ? llaveFotosPresupuesto(o) : llaveFotosAvance(o), enviadas = FotosAvance.enviadasDe(llave);
+    if (enviadas.includes(FotosAvance.claveFoto(vieja))) FotosAvance.guardar(llave, FotosAvance.marcar(enviadas, [r.path]));
+  }
+  await cambiarFotosLocal(id, (x) => FotosMigrar.cambiarPorNube(x, r.destino, vieja, r.path));   // sin copia vieja, solo asegura la ruta
+  await repintarFotosOrden();
+  if (vieja && document.getElementById("view-ajustes")?.classList.contains("active") && !document.getElementById("btnSubirFotosLocales").disabled) await pintarFotosLocales();
+}
+
+/* ---- Ajustes · «Subir a la nube las fotos de este teléfono (N)» ----
+   De a 5 para no llenar el teléfono con copias. Cada foto lleva un id que sale de su contenido (FotosMigrar.idEstable): repetir, tocar dos
+   veces o cerrar a la mitad nunca la duplica. Lo que no llegue a confirmarse se queda en el teléfono y el contador lo sigue diciendo. */
+async function pintarFotosLocales() {
+  const card = document.getElementById("cardFotosLocales");
+  const n = fotosTallerNube() ? FotosMigrar.fotosLocalesPendientes(await DB.getAll("ordenes")).length : 0;
+  card.style.display = n ? "" : "none";
+  document.getElementById("fotosLocalesTexto").textContent = `${n} foto${n === 1 ? "" : "s"} de órdenes ${n === 1 ? "está" : "están"} solo en este teléfono. Súbelas para verlas en los demás y no perderlas si se daña.`;
+  document.getElementById("btnSubirFotosLocales").textContent = `Subir a la nube las fotos de este teléfono (${n})`;
+  return n;
+}
+async function subirFotosLocales(alAvanzar) {
+  const lista = FotosMigrar.fotosLocalesPendientes(await DB.getAll("ordenes"));
+  for (let i = 0; i < lista.length; i++) {
+    const f = lista[i], id = await FotosMigrar.idEstable(f), path = SyncFotos.rutaDe(f.destino, f.ordenUid, id);
+    if (alAvanzar) alAvanzar(i + 1, lista.length);
+    const o = await DB.get("ordenes", f.ordenId);
+    if (rutasDeFotos(o, f.destino).includes(path)) { await trasFotoLigada({ orden_id: f.ordenUid, path, destino: f.destino }); continue; }   // ya estaba ligada
+    const enCola = (await syncBd.blobs.todos()).find((b) => b.operation_id === id);
+    if (enCola && enCola.estado === "rechazada") await syncBd.transaccion(["blobs"], "readwrite", (t) => t.put("blobs", { ...enCola, estado: "pendiente", intentos: 0, siguiente_en: 0 }));
+    else if (!enCola && !(await syncBd.outbox.todos()).some((op) => op.op_id === id)) {
+      let blob = FotosMigrar.dataUrlABlob(f.dataUrl);
+      try { blob = (await SyncFotos.comprimir(blob)).blob; } catch (e) { /* se sube la original */ }
+      await SyncFotos.encolar(syncBd, { ordenUid: f.ordenUid, blob, destino: f.destino, operationId: id, migrada: true });
+    }
+    if (i % 5 === 4 || i === lista.length - 1) {
+      const r = await flushFotosPendientes();
+      await syncMotor.flush();
+      if (!isOnline() || r?.detenido) break;
+    }
+  }
+}
+document.getElementById("btnSubirFotosLocales")?.addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try {
+    if (!isOnline()) { toast("Necesitas Internet para subir las fotos", "off"); return; }
+    if (!(await showConfirm("Usa datos: mejor con Wi-Fi. Puedes seguir trabajando mientras suben.", { titulo: "¿Subir las fotos a la nube?", textoOk: "Subir" }))) return;
+    await subirFotosLocales((i, n) => { btn.textContent = `Subiendo ${i} de ${n}…`; });
+    // las últimas pueden ir todavía en camino: se espera su confirmación (hasta 15 s) antes de decir cuántas quedan
+    for (let i = 0; i < 60 && isOnline(); i++) {
+      if (!fotosTrasLigar.size && !(await syncBd.outbox.todos()).some((o) => o.rpc === "agregar_foto_taller" && o.estado !== "rejected")) break;
+      await new Promise((ok) => setTimeout(ok, 250));
+    }
+    const quedan = await pintarFotosLocales();
+    toast(quedan ? `Quedan ${quedan} foto${quedan === 1 ? "" : "s"} en este teléfono: vuelve a intentarlo con buena señal` : "Fotos subidas a la nube", quedan ? "off" : undefined);
+  } catch (err) { toast("No se pudieron subir las fotos: " + (err?.message || err), "off"); } finally { btn.disabled = false; pintarFotosLocales(); }
+});
+const fotosTrasLigar = new Set();
+function alConfirmarFoto(r) {
+  const p = trasFotoLigada(r).catch((e) => console.warn("[3.17.1] foto subida: no se pudo poner al día la copia local", e)).finally(() => fotosTrasLigar.delete(p));
+  fotosTrasLigar.add(p);
+}
+/* Cualquier foto se abre en grande al tocarla. */
+document.addEventListener("click", (e) => {
+  const img = e.target.closest?.("img[data-ver-foto]");
+  if (!img || !img.src) return;
+  document.getElementById("modalFotoImg").src = img.src;
+  document.getElementById("modalFoto").classList.add("active");
+});
+document.getElementById("btnCerrarFoto")?.addEventListener("click", () => document.getElementById("modalFoto").classList.remove("active"));
+
 /* ================= 3.15 · BLOQUE 3 · ALMACENAMIENTO LOCAL: FALLO A LA VISTA =================
    Nunca se confunde con «sin Internet» (eso sigue funcionando offline). Se detiene lo que podría escribir, se explica y se
    ofrece reintentar/reabrir. Nada se borra, recrea ni limpia. */
@@ -1157,8 +1350,7 @@ async function alCambiosRemotos(cambios) {
   // 3.15 (Bloque 8): con el detalle de una orden abierto, la evidencia nueva del mecánico aparece sola (solo se repintan las FOTOS:
   // lo que la persona esté escribiendo en la orden no se toca)
   if (currentOrderId != null && document.getElementById("view-detalle")?.classList.contains("active") && cambios.some((c) => c.ent === "ordenes" || c.ent === "*")) {
-    const o = await DB.get("ordenes", currentOrderId).catch(() => null);
-    if (o) await renderDetalleFotos(o);
+    await repintarFotosOrden().catch(() => {});
   }
 }
 
@@ -1443,20 +1635,21 @@ async function ejecutarFinanciera(op, accion) {
   return r;
 }
 
-async function registrarVentaNube({ items, clienteId, clienteNombre, metodoPago, efectivoRecibido }) {
+async function registrarVentaNube({ items, clienteId, clienteNombre, metodoPago, efectivoRecibido, mecanico }) {
   const total = items.reduce((s, it) => s + it.cantidad * it.precio, 0);
   const op = syncFin.construir.venta({
     items: await itemsConUid(items), clienteUid: await uidDe("clientes", clienteId), clienteNombre, metodoPago, efectivoRecibido,
+    mecanicoUid: mecanico?.id || null,
     ocurrioEn: new Date().toISOString(), offline: !isOnline(), deviceId: await syncBd.deviceId(),
   });
   const r = await ejecutarFinanciera(op, "registrar la venta");
   if (r.estado === "ok") await bajarNube(["inventario", "ventas_rapidas", "caja_movimientos"]);
   const venta = {
-    items: op.params.p_items.map((x, i) => ({ nombre: x.nombre, cantidad: x.cantidad, precio: x.precio, inventarioId: items[i].inventarioId || null })),
+    items: op.params.p_items.map((x, i) => ({ nombre: x.nombre, cantidad: x.cantidad, precio: x.precio, inventarioId: items[i].inventarioId || null, ...(x.tipo ? { tipo: x.tipo } : {}) })),
     clienteId: clienteId || null, clienteNombre: clienteNombre || null, metodoPago, total: SyncFinanzas.r2(r.resultado?.total ?? total),
     efectivoRecibido: metodoPago === "efectivo" ? Number(efectivoRecibido) || 0 : null,
     cambio: metodoPago === "efectivo" ? Math.max(0, (Number(efectivoRecibido) || 0) - total) : 0,
-    fechaISO: op.params.p_occurred_at, creadoEn: Date.now(), ...asignacionDelUsuarioActual(),
+    fechaISO: op.params.p_occurred_at, creadoEn: Date.now(), ...(mecanico?.id ? { mecanico: mecanico.nombre || "", mecanicoId: mecanico.id } : asignacionDelUsuarioActual()),
   };
   const id = await guardarProvisional("ventas_rapidas", op.meta.uid, venta);
   const negativos = r.resultado?.stock_negativo || [];
@@ -1739,9 +1932,9 @@ function costoDelItem(it, inventario) {
    IndexedDB ya garantiza atomicidad dentro de una misma transacción: si cualquier
    request falla, el navegador aborta TODA la transacción automáticamente (no hay
    que revertir nada a mano) y t.onerror/t.onabort se disparan en vez de t.oncomplete. */
-function registrarVentaRapida({ items, clienteId, clienteNombre, metodoPago, efectivoRecibido }) {
+function registrarVentaRapida({ items, clienteId, clienteNombre, metodoPago, efectivoRecibido, mecanico }) {
   // SYNC-7B: en modo nube la venta es UNA RPC (venta+renglones+ledger+caja+auditoría, todo o nada)
-  if (finanzasNube()) return registrarVentaNube({ items, clienteId, clienteNombre, metodoPago, efectivoRecibido });
+  if (finanzasNube()) return registrarVentaNube({ items, clienteId, clienteNombre, metodoPago, efectivoRecibido, mecanico });
   return new Promise((resolve, reject) => {
     if (!items || !items.length) { reject(new Error("El carrito está vacío")); return; }
 
@@ -2061,7 +2254,7 @@ function programarChipNube() {
   chipNubeT = setTimeout(() => { chipNubeT = null; renderSyncChipNube(); }, 150);
 }
 const ENTIDAD_LEGIBLE = { clientes: "Clientes", motos: "Motos", citas: "Citas", categorias_inv: "Categorías", inventario: "Inventario",
-  cotizaciones: "Cotizaciones", ordenes: "Órdenes", ventas_rapidas: "Ventas", creditos: "Créditos", caja_movimientos: "Caja", rpc: "Operación" };
+  cotizaciones: "Cotizaciones", ordenes: "Órdenes", ventas_rapidas: "Ventas", creditos: "Créditos", caja_movimientos: "Caja", trabajos_rapidos: "Trabajos rápidos", rpc: "Operación" };
 // SYNC-9: fotos que la nube rechazó de forma definitiva (orden reasignada/cerrada, sin permiso) — nunca en silencio
 async function fotosRechazadas() {
   if (!syncBd || !window.SyncFotos) return [];
@@ -2114,7 +2307,7 @@ async function abrirRevisionSync() {
       ${c.motivo === "borrado_remoto" ? "" : `<button type="button" class="btn small ghost" data-rev-conflicto="${Number(c.id)}" data-decision="mio">Conservar la mía</button>`}</div>`);
   }
   for (const b of await fotosRechazadas()) {
-    filas.push(`<div class="card" style="margin:6px 0;padding:8px;"><strong>Fotos</strong> · La nube no aceptó una foto de una orden<br>
+    filas.push(`<div class="card" style="margin:6px 0;padding:8px;"><strong>Fotos</strong> · La nube no aceptó una foto de ${b.entidad === "trabajos_rapidos" ? "un trabajo rápido" : "una orden"}<br>
       <small>${esc(b.error || "")}${b.creado_en ? " · " + esc(fechaCorta(b.creado_en)) : ""}</small><br>
       <button type="button" class="btn small ghost" data-rev-foto="${Number(b.id)}">Entendido, quitar de la lista</button></div>`);
   }
@@ -3134,18 +3327,9 @@ async function renderMiTrabajo() {
   await renderMensajesMiTrabajo();
   await pintarBadgeMensajes();
 
-  const mias = citas.filter(esTrabajoPropio).filter(c => !citaCerrada(c))
-    .sort((a, b) => `${a.fecha}${a.hora}`.localeCompare(`${b.fecha}${b.hora}`));
-  document.getElementById("miTrabajoCitas").innerHTML = mias.length ? mias.map(c => `
-    <div class="card" style="margin-bottom:0.6rem;">
-      <div style="display:flex; justify-content:space-between; gap:0.6rem; align-items:baseline;">
-        <b>${esc(nombreCliente(c.clienteId) || c.nombreTmp || "Cliente")}</b>
-        <span class="pill">${esc(citaWhenInfo(c).label)} ${esc(c.hora || "")}</span>
-      </div>
-      <div class="meta">${esc(c.motivo || "Sin motivo especificado")}</div>
-      <div class="meta">${esc(telCliente(c.clienteId) || c.telefonoTmp || "sin teléfono")}</div>
-    </div>`).join("")
-    : `<div class="card"><p style="color:var(--text-muted); margin:0;">No hay citas en este dispositivo.</p></div>`;
+  await renderTrabajosRapidos();
+
+  await renderCitasMecanico(citas, nombreCliente, telCliente);
 
   const abiertas = ordenes.filter(esTrabajoPropio).filter(o => o.estado !== "entregado");
   const entregadas = ordenes.filter(esTrabajoPropio).filter(o => o.estado === "entregado");
@@ -3179,6 +3363,280 @@ async function renderMiTrabajo() {
     el.addEventListener("click", () => openOrder(Number(el.dataset.id)));
   });
 }
+
+/* ================= 3.17.0 · MI TRABAJO · «＋ TRABAJO RÁPIDO» =================
+   El mecánico anota un trabajo suelto (sin orden) y cómo le pagaron. Sube por el outbox con registrar_trabajo_rapido (sin señal queda en
+   la cola); el dueño lo confirma («Recibí el dinero», entra a caja) o lo rechaza desde el Taller. Aquí solo se muestra el estado
+   propio del trabajo. La copia local provisional lleva el MISMO uid: la versión del servidor la reemplaza, nunca se duplica. */
+async function trabajosRapidosLocales() {
+  if (!syncBd) return [];
+  try { return await syncBd.datos.todos("trabajos_rapidos"); } catch (e) { return []; }
+}
+let trabajosRapidosPullEn = 0;
+async function renderTrabajosRapidos(sinPull) {
+  const caja = document.getElementById("miTrabajoRapidoBox");
+  if (!caja) return;
+  caja.style.display = esMecanicoCuenta() && syncBd ? "" : "none";
+  if (caja.style.display === "none") return;
+  // sin aviso en vivo para esta tabla: al abrir Mi trabajo se pregunta a la nube (como mucho cada 15 s) y se repinta solo si algo cambió
+  if (!sinPull && isOnline() && Date.now() - trabajosRapidosPullEn > 15000) {
+    trabajosRapidosPullEn = Date.now();
+    syncMotor.pull("trabajos_rapidos").then((r) => { if (r && r.ok) renderTrabajosRapidos(true); }).catch(() => {});
+  }
+  const hoy = FechaNegocio.hoy();
+  const [todos, ops] = await Promise.all([trabajosRapidosLocales(), syncBd.outbox.todos().catch(() => [])]);
+  const lista = todos.filter((t) => t.mecanicoUid === currentUser.perfilId && FechaNegocio.diaDe(t.ocurrioEn) === hoy)
+    .sort((a, b) => (b.ocurrioEn || 0) - (a.ocurrioEn || 0));
+  const cont = document.getElementById("miTrabajoRapidos");
+  if (!lista.length) { cont.innerHTML = `<div class="card"><p style="color:var(--text-muted); margin:0;">Hoy no has anotado trabajos rápidos.</p></div>`; return; }
+  cont.innerHTML = lista.map((t) => {
+    const op = ops.find((o) => o.rpc === "registrar_trabajo_rapido" && o.uid === t.uid);
+    let estado, clase = "soon", quitar = "";
+    if (op && op.estado === "rejected") { estado = `No se registró: ${esc(op.error?.mensaje || "rechazado")}`; clase = "due"; quitar = `<button type="button" class="btn small ghost" data-quitar-trabajo="${t.id}" data-seq="${op.seq}">Quitar</button>`; }
+    else if (t.estado === "confirmado") { estado = "Recibido por el dueño"; clase = "ok"; }
+    else if (t.estado === "rechazado") { estado = `No recibido: ${esc(t.rechazoMotivo || "sin motivo")}`; clase = "due"; }
+    else estado = op || t._pend ? "Por confirmar · pendiente de envío" : "Por confirmar";
+    const precio = Number.isInteger(t.precio) ? String(t.precio) : t.precio.toFixed(2);
+    return `<div class="card" style="margin-bottom:0.6rem;" data-trabajo-rapido="${esc(t.uid)}">
+      <div style="display:flex; justify-content:space-between; gap:0.6rem; align-items:baseline; flex-wrap:wrap;">
+        <span><b>${esc(t.descripcion)}</b> · L ${esc(precio)} · <span class="mant-badge ${clase}" data-estado-trabajo>${estado}</span></span>${quitar}
+      </div>
+      <div class="meta">${t.metodoPago === "transferencia" ? "Transferencia" : "Efectivo"}${t.placa ? " · placa " + esc(t.placa) : ""}</div>
+    </div>`;
+  }).join("");
+  cont.querySelectorAll("[data-quitar-trabajo]").forEach((b) => b.addEventListener("click", async () => {
+    const t0 = todos.find((t) => t.id === Number(b.dataset.quitarTrabajo));
+    for (const f of await syncBd.blobs.todos()) if (f.entidad === "trabajos_rapidos" && f.uid === t0?.uid) await syncBd.blobs.borrar(f.id);   // su foto ya no tiene a qué ligarse
+    await syncMotor.descartarRechazada(Number(b.dataset.seq));
+    await syncBd.transaccion(["trabajos_rapidos"], "readwrite", (t) => t.borrar("trabajos_rapidos", Number(b.dataset.quitarTrabajo)));
+    renderTrabajosRapidos(); programarChipNube();
+  }));
+}
+/* 3.17.1 · CITAS DEL MECÁNICO (cambio 4). Con cuenta de nube el mecánico ve «Mis citas» o la «Agenda del taller» (hoy a 30 días, de
+   todos; el teléfono solo en las suyas y en las sin asignar: lo decide el servidor) y agenda, mueve o cancela las suyas. Todo va por la
+   cola (citas-mecanico.js → agendar/mover/cancelar_cita_mecanico): sin señal queda «pendiente de envío». Lo pendiente o rechazado se lee
+   de la cola, no del registro: una cita movida sin señal NO se reescribe en el teléfono hasta que el servidor la acepta. */
+const RPC_CITAS_MEC = ["agendar_cita_mecanico", "mover_cita_mecanico", "cancelar_cita_mecanico"];
+let filtroCitasMec = "mias";
+let citaMecEnEdicion = null;   // null = agendar; { uid } = mover esa cita
+const diaCitaMec = (iso) => (window.CitasMecanico ? CitasMecanico.etiquetaDia(iso, FechaNegocio.hoy()) : iso);
+async function renderCitasMecanico(citas, nombreCliente, telCliente) {
+  const cont = document.getElementById("miTrabajoCitas");
+  const nube = esMecanicoCuenta() && !!syncBd && !!window.CitasMecanico;
+  document.getElementById("btnAgendarCitaMec").style.display = nube ? "" : "none";
+  document.getElementById("miCitasFiltro").style.display = nube ? "" : "none";
+  document.getElementById("miTrabajoCitasTitulo").textContent = nube ? "Citas" : "Mis citas";
+  const esMia = (c) => (nube && c.esMia !== undefined ? c.esMia : esTrabajoPropio(c));
+  const abiertas = citas.filter(c => !citaCerrada(c));
+  const ops = nube ? (await syncBd.outbox.todos().catch(() => [])).filter((o) => RPC_CITAS_MEC.includes(o.rpc)) : [];
+  const opDe = (uid) => ops.filter((o) => o.uid === uid).sort((a, b) => b.seq - a.seq)[0];
+  // una cita agendada que la nube RECHAZÓ ya no está en la agenda (el barrido retira la copia provisional): se arma desde la cola para
+  // que siga a la vista con su motivo hasta que el mecánico elija otra hora o la quite. Nunca desaparece en silencio.
+  const conUid = new Set(citas.map((c) => c.uid));
+  const rechazadasSinCopia = ops.filter((o) => o.rpc === "agendar_cita_mecanico" && o.estado === "rejected" && !conUid.has(o.uid)).map((o) => ({
+    uid: o.uid, fecha: o.params.p_fecha, hora: o.params.p_hora, motivo: o.params.p_motivo, nombreTmp: o.params.p_nombre, telefonoTmp: o.params.p_telefono || "",
+    clienteId: null, mecanicoId: o.params.p_para_mi ? currentUser?.perfilId : null, mecanico: "", esMia: true }));
+  const lista = [...((!nube || filtroCitasMec === "mias") ? abiertas.filter(esMia) : abiertas), ...rechazadasSinCopia];
+  if (!lista.length) {
+    cont.innerHTML = `<div class="card"><p style="color:var(--text-muted); margin:0;">${nube && filtroCitasMec === "taller" ? "No hay citas en los próximos 30 días." : nube ? "No tienes citas pendientes." : "No hay citas en este dispositivo."}</p></div>`;
+    return;
+  }
+  const grupos = nube ? CitasMecanico.agruparAgenda(lista.map((c) => ({ ...c, esMia: esMia(c) })), FechaNegocio.hoy())
+    : [{ etiqueta: "", citas: lista.sort((a, b) => `${a.fecha}${a.hora}`.localeCompare(`${b.fecha}${b.hora}`)) }];
+  cont.innerHTML = grupos.map((g) => `${g.etiqueta ? `<p class="meta" style="margin:0.4rem 0 0.3rem; font-weight:600;">${esc(g.etiqueta)}</p>` : ""}${g.citas.map((c) => {
+    const op = opDe(c.uid);
+    let estado = "", acciones = "";
+    if (op && op.estado === "rejected") {
+      const que = op.rpc === "agendar_cita_mecanico" ? "No se agendó" : op.rpc === "mover_cita_mecanico" ? "No se movió" : "No se canceló";
+      estado = `<span class="mant-badge due" data-estado-cita>${que}: ${esc(op.error?.mensaje || "rechazada")}</span>`;
+      acciones = op.rpc === "agendar_cita_mecanico"
+        ? `<button type="button" class="btn small" data-cita-otra-hora="${esc(c.uid)}" data-seq="${op.seq}">Elegir otra hora</button> <button type="button" class="btn small ghost" data-cita-quitar="${esc(c.uid)}" data-seq="${op.seq}">Quitar</button>`
+        : `<button type="button" class="btn small ghost" data-cita-entendido="${op.seq}">Entendido</button>`;
+    } else if (op) {
+      estado = `<span class="mant-badge soon" data-estado-cita>${op.rpc === "mover_cita_mecanico" ? `Moviendo a ${esc(diaCitaMec(op.params.p_fecha))} ${esc(op.params.p_hora)} · ` : op.rpc === "cancelar_cita_mecanico" ? "Cancelando · " : ""}pendiente de envío</span>`;
+    } else if (nube && c.puedoEditar) {
+      acciones = `<button type="button" class="btn small" data-cita-mover="${esc(c.uid)}">Mover</button> <button type="button" class="btn small ghost" data-cita-cancelar="${esc(c.uid)}">Cancelar</button>`;
+    }
+    const tel = telCliente(c.clienteId) || c.telefonoTmp || "";
+    const quien = c.mecanicoId ? (c.mecanicoId === currentUser?.perfilId ? "Tú" : (c.mecanico || "Otro mecánico")) : "Sin asignar";
+    return `<div class="card" style="margin-bottom:0.6rem;" data-cita-mec="${esc(c.uid || "")}">
+      <div style="display:flex; justify-content:space-between; gap:0.6rem; align-items:baseline; flex-wrap:wrap;">
+        <b>${esc(c.hora || "")} · ${esc(nombreCliente(c.clienteId) !== "Cliente" ? nombreCliente(c.clienteId) : (c.nombreTmp || "Cliente"))}</b>
+        <span class="pill">${nube ? esc(quien) : `${esc(citaWhenInfo(c).label)} ${esc(c.hora || "")}`}</span>
+      </div>
+      <div class="meta">${esc(c.motivo || "Sin motivo especificado")}</div>
+      ${tel ? `<div class="meta">${esc(tel)}</div>` : ""}
+      ${c.agendadaPor ? `<div class="meta">Agendada por ${esc(c.agendadaPor)}</div>` : ""}
+      ${estado ? `<div style="margin-top:0.3rem;">${estado}</div>` : ""}
+      ${acciones ? `<div style="margin-top:0.5rem; display:flex; gap:0.4rem; flex-wrap:wrap;">${acciones}</div>` : ""}
+    </div>`;
+  }).join("")}`).join("");
+  const porUid = (uid) => lista.find((c) => c.uid === uid);
+  cont.querySelectorAll("[data-cita-mover]").forEach((b) => b.addEventListener("click", () => abrirCitaMec(porUid(b.dataset.citaMover))));
+  cont.querySelectorAll("[data-cita-cancelar]").forEach((b) => b.addEventListener("click", () => cancelarCitaMec(porUid(b.dataset.citaCancelar))));
+  cont.querySelectorAll("[data-cita-entendido]").forEach((b) => b.addEventListener("click", async () => {
+    await syncMotor.descartarRechazada(Number(b.dataset.citaEntendido));
+    await bajarNube(["citas"]); renderMiTrabajo(); programarChipNube();
+  }));
+  const quitarAgendada = async (uid, seq) => {
+    await syncMotor.descartarRechazada(seq);
+    const c = porUid(uid);
+    if (c?.id != null) await syncBd.transaccion(["citas"], "readwrite", (t) => t.borrar("citas", c.id));
+    return c;
+  };
+  cont.querySelectorAll("[data-cita-quitar]").forEach((b) => b.addEventListener("click", async () => {
+    await quitarAgendada(b.dataset.citaQuitar, Number(b.dataset.seq)); renderMiTrabajo(); programarChipNube();
+  }));
+  cont.querySelectorAll("[data-cita-otra-hora]").forEach((b) => b.addEventListener("click", async () => {
+    const op = ops.find((o) => o.seq === Number(b.dataset.seq));
+    await quitarAgendada(b.dataset.citaOtraHora, Number(b.dataset.seq));
+    await renderMiTrabajo(); programarChipNube();
+    abrirCitaMec(null, op?.params);
+  }));
+}
+function abrirCitaMec(cita, previo) {
+  citaMecEnEdicion = cita ? { uid: cita.uid } : null;
+  const p = previo || {};
+  document.getElementById("citaMecTitulo").textContent = cita ? "Mover cita" : "＋ Agendar cita";
+  document.getElementById("citaMecDatos").style.display = cita ? "none" : "";
+  document.getElementById("citaMecHint").textContent = cita
+    ? `${cita.nombreTmp || "Cliente"} · ${cita.motivo || ""}. Elige la nueva fecha y hora.`
+    : "Queda en la agenda del taller. Si no hay señal, se envía sola al volver la red.";
+  document.getElementById("citaMecFecha").value = cita ? cita.fecha : (p.p_fecha || FechaNegocio.hoy());
+  document.getElementById("citaMecFecha").min = FechaNegocio.hoy();
+  document.getElementById("citaMecHora").value = cita ? cita.hora : "";
+  document.getElementById("citaMecNombre").value = p.p_nombre || "";
+  document.getElementById("citaMecTelefono").value = p.p_telefono || "";
+  document.getElementById("citaMecMotivo").value = p.p_motivo || "";
+  document.querySelectorAll("#citaMecPara .seg-opt").forEach((b) => b.classList.toggle("active", b.dataset.para === (p.p_para_mi === false ? "nadie" : "mi")));
+  document.getElementById("citaMecError").textContent = "";
+  document.getElementById("modalCitaMec").classList.add("active");
+}
+async function cancelarCitaMec(cita) {
+  if (!cita) return;
+  const motivo = await pedirMotivo("¿Cancelar la cita?");
+  if (!motivo) return;
+  try {
+    const op = CitasMecanico.cancelar({ uid: cita.uid, motivo, deviceId: await syncBd.deviceId() });
+    await syncMotor.encolarRpc(op.rpc, op.params, op.meta);
+    toast(isOnline() ? "Cancelando la cita…" : "Sin conexión: la cancelación se envía sola al volver la red");
+  } catch (e) { toast(e.message || String(e), "off"); return; }
+  await renderMiTrabajo(); programarChipNube();
+}
+document.getElementById("btnAgendarCitaMec")?.addEventListener("click", () => abrirCitaMec(null));
+document.getElementById("btnCancelarCitaMec")?.addEventListener("click", () => document.getElementById("modalCitaMec").classList.remove("active"));
+document.querySelectorAll("#citaMecPara .seg-opt").forEach((b) => b.addEventListener("click", () => {
+  document.querySelectorAll("#citaMecPara .seg-opt").forEach((x) => x.classList.toggle("active", x === b));
+}));
+document.querySelectorAll("#miCitasFiltro .seg-opt").forEach((b) => b.addEventListener("click", () => {
+  filtroCitasMec = b.dataset.filtro;
+  document.querySelectorAll("#miCitasFiltro .seg-opt").forEach((x) => x.classList.toggle("active", x === b));
+  renderMiTrabajo();
+}));
+const btnGuardarCitaMec = document.getElementById("btnGuardarCitaMec");
+if (btnGuardarCitaMec) alHacerClicUnaVez(btnGuardarCitaMec, async () => {
+  const error = document.getElementById("citaMecError");
+  error.textContent = "";
+  if (!esMecanicoCuenta() || !syncBd || !window.CitasMecanico) { error.textContent = "Este dispositivo no está conectado a la nube del taller."; return; }
+  const fecha = document.getElementById("citaMecFecha").value, hora = document.getElementById("citaMecHora").value;
+  let op;
+  try {
+    const deviceId = await syncBd.deviceId();
+    op = citaMecEnEdicion
+      ? CitasMecanico.mover({ uid: citaMecEnEdicion.uid, fecha, hora, deviceId }, FechaNegocio.hoy())
+      : CitasMecanico.agendar({ fecha, hora, deviceId, nombre: document.getElementById("citaMecNombre").value,
+          telefono: document.getElementById("citaMecTelefono").value, motivo: document.getElementById("citaMecMotivo").value,
+          paraMi: document.querySelector("#citaMecPara .seg-opt.active")?.dataset.para !== "nadie" }, FechaNegocio.hoy());
+  } catch (e) { error.textContent = e.message; return; }
+  try {
+    if (!citaMecEnEdicion) {
+      const p = op.params;
+      await guardarProvisional("citas", op.meta.uid, { fecha: p.p_fecha, hora: p.p_hora, motivo: p.p_motivo, estado: null, confirmada: false,
+        mecanico: p.p_para_mi ? (currentUser.nombre || "") : "", mecanicoId: p.p_para_mi ? currentUser.perfilId : null,
+        nombreTmp: p.p_nombre, telefonoTmp: p.p_telefono || "", clienteId: null, agendadaPor: currentUser.nombre || "", esMia: true });
+    }
+    await syncMotor.encolarRpc(op.rpc, op.params, op.meta);
+    document.getElementById("modalCitaMec").classList.remove("active");
+    toast(isOnline() ? (citaMecEnEdicion ? "Moviendo la cita…" : "Cita agendada") : "Sin conexión: la cita se envía sola al volver la red");
+  } catch (e) { error.textContent = "No se pudo guardar la cita: " + (e.message || e); return; }
+  await renderMiTrabajo(); programarChipNube();
+});
+async function trasCitaMecEnviada() {
+  await bajarNube(["citas"]);
+  try { await syncMotor.barrer("citas"); } catch (e) { /* sin red */ }
+  if (document.getElementById("view-mi-trabajo")?.classList.contains("active")) renderMiTrabajo();
+}
+
+/* 3.17.1: foto opcional del trabajo rápido. Se comprime al elegirla y entra a la cola en el mismo toque de «Guardar»; espera a que el trabajo
+   exista en la nube (esperaOp) y solo entonces sube. */
+let fotoTrabajoRapido = null;   // Blob ya comprimido
+function ponerFotoTrabajoRapido(blob) {
+  const vista = document.getElementById("trabajoRapidoFotoVista"), antes = vista.querySelector("img");
+  if (antes) URL.revokeObjectURL(antes.src);
+  fotoTrabajoRapido = blob;
+  vista.style.display = blob ? "" : "none";
+  vista.innerHTML = blob ? `<span class="foto-orden"><img src="${esc(URL.createObjectURL(blob))}" alt="Foto del trabajo"><button type="button" class="foto-quitar" aria-label="Quitar la foto">✕</button></span>` : "";
+  vista.querySelector("button")?.addEventListener("click", () => ponerFotoTrabajoRapido(null));
+  document.getElementById("trabajoRapidoFotoBoton").textContent = blob ? "📷 Cambiar la foto" : "📷 Foto · opcional";
+}
+document.getElementById("trabajoRapidoFoto")?.addEventListener("change", async (e) => {
+  const file = e.target.files?.[0], btn = document.getElementById("btnGuardarTrabajoRapido");
+  e.target.value = "";
+  if (!file || !window.SyncFotos) return;
+  btn.disabled = true;   // «Guardar» espera a que la foto esté lista: si no, el trabajo se iría sin ella
+  try { ponerFotoTrabajoRapido((await SyncFotos.comprimir(file)).blob); }
+  catch (err) { document.getElementById("trabajoRapidoError").textContent = "No se pudo leer esa foto: elige otra o guarda sin foto."; }
+  finally { btn.disabled = false; }
+});
+
+function abrirTrabajoRapido() {
+  ponerFotoTrabajoRapido(null);
+  document.getElementById("trabajoRapidoDescripcion").value = "";
+  document.getElementById("trabajoRapidoPrecio").value = "";
+  document.getElementById("trabajoRapidoPlaca").value = "";
+  document.getElementById("trabajoRapidoError").textContent = "";
+  document.querySelectorAll("#trabajoRapidoMetodo .seg-opt").forEach((b) => b.classList.toggle("active", b.dataset.metodo === "efectivo"));
+  document.getElementById("modalTrabajoRapido").classList.add("active");
+  document.getElementById("trabajoRapidoDescripcion").focus();
+}
+document.getElementById("btnTrabajoRapido")?.addEventListener("click", abrirTrabajoRapido);
+document.getElementById("btnCancelarTrabajoRapido")?.addEventListener("click", () => document.getElementById("modalTrabajoRapido").classList.remove("active"));
+document.querySelectorAll("#trabajoRapidoMetodo .seg-opt").forEach((b) => b.addEventListener("click", () => {
+  document.querySelectorAll("#trabajoRapidoMetodo .seg-opt").forEach((x) => x.classList.toggle("active", x === b));
+}));
+const btnGuardarTrabajoRapido = document.getElementById("btnGuardarTrabajoRapido");
+if (btnGuardarTrabajoRapido) alHacerClicUnaVez(btnGuardarTrabajoRapido, async () => {
+  const error = document.getElementById("trabajoRapidoError");
+  error.textContent = "";
+  if (!esMecanicoCuenta() || !syncBd || !syncFin) { error.textContent = "Este dispositivo no está conectado a la nube del taller."; return; }
+  let op;
+  try {
+    op = syncFin.construir.trabajoRapido({
+      descripcion: document.getElementById("trabajoRapidoDescripcion").value,
+      precio: document.getElementById("trabajoRapidoPrecio").value.replace(",", "."),
+      metodoPago: document.querySelector("#trabajoRapidoMetodo .seg-opt.active")?.dataset.metodo,
+      placa: document.getElementById("trabajoRapidoPlaca").value,
+      ocurrioEn: new Date().toISOString(), deviceId: await syncBd.deviceId(),
+    });
+  } catch (e) { error.textContent = e.message; return; }
+  try {
+    const p = op.params;
+    await syncBd.transaccion(["trabajos_rapidos", "mapa"], "readwrite", async (t) => {
+      const id = await t.put("trabajos_rapidos", { uid: op.meta.uid, mecanicoUid: currentUser.perfilId, mecanicoNombre: currentUser.nombre || "", descripcion: p.p_descripcion,
+        precio: p.p_precio, metodoPago: p.p_metodo, placa: (p.p_placa || "").toUpperCase(), estado: "por_confirmar", ventaUid: null, decididoEn: null, rechazoMotivo: "",
+        ocurrioEn: Date.now(), _rev: 0, _base: null, _pend: true });
+      await t.put("mapa", { uid: op.meta.uid, entidad: "trabajos_rapidos", local_id: id });
+    });
+    const { op_id } = await syncMotor.encolarRpc(op.rpc, op.params, op.meta);
+    if (fotoTrabajoRapido) {
+      try { await SyncFotos.encolar(syncBd, { trabajoUid: op.meta.uid, destino: "trabajo_rapido", blob: fotoTrabajoRapido, esperaOp: op_id }); flushFotosPendientes(); }
+      catch (e) { toast("El trabajo se guardó, pero la foto no: " + (e.message || e), "off"); }
+    }
+    document.getElementById("modalTrabajoRapido").classList.remove("active");
+    toast(isOnline() ? "Trabajo anotado: espera la confirmación del dueño" : "Sin conexión: el trabajo queda pendiente y se envía solo al volver la red");
+  } catch (e) { error.textContent = "No se pudo guardar el trabajo: " + (e.message || e); return; }
+  await renderTrabajosRapidos();
+});
 
 function etiquetaEtapa(key) {
   return STAGES.find(s => s.key === key)?.label || key || "—";
@@ -3250,11 +3708,11 @@ async function renderDashboard() {
       <span class="big">${money(fin.porCobrar)}</span>
       <span class="sub">${plural(fin.creditosConSaldo, "crédito con saldo", "créditos con saldo")} · todavía no es dinero</span>
     </button>
-    <div class="widget-card ${fin.entregadoSinCobrar > 0 ? "tint-amber" : ""}" id="cardEntregadoSinCobrar">
+    <button type="button" class="widget-card ${fin.entregadoSinCobrar > 0 ? "tint-amber" : ""}" id="cardEntregadoSinCobrar" style="text-align:left; font-family:inherit; cursor:pointer;">
       <span class="eyebrow">Entregado sin cobrar</span>
       <span class="big">${money(fin.entregadoSinCobrar)}</span>
-      <span class="sub">${plural(fin.ordenesEntregadasSinCobrar, "orden entregada", "órdenes entregadas")} sin cobro ni crédito</span>
-    </div>` : ""}
+      <span class="sub">${plural(fin.ordenesEntregadasSinCobrar, "orden entregada", "órdenes entregadas")} sin cobro ni crédito · toca para verlas</span>
+    </button>` : ""}
     <button type="button" class="widget-card" id="cardCotizaciones" style="text-align:left; font-family:inherit; cursor:pointer;">
       <span class="eyebrow">Cotizado sin cerrar</span>
       <span class="big">${money(cotizacionesVivas.reduce((s, c) => s + totalCotizacion(c), 0))}</span>
@@ -3271,6 +3729,7 @@ async function renderDashboard() {
       <div class="seg-legend">${porEtapa.map(s => `<span><span class="dot" style="background:${stageColor[s.key]}"></span>${esc(s.label)} <b>${s.count}</b></span>`).join("")}</div>
     </div>
   `;
+  document.getElementById("cardEntregadoSinCobrar")?.addEventListener("click", verOrdenesSinCobrar);
   document.getElementById("cardPorCobrarDash")?.addEventListener("click", () => {
     showView("creditos");
     document.querySelectorAll(".nav-item[data-view]").forEach(b => b.classList.toggle("active", b.dataset.view === "creditos"));
@@ -3387,7 +3846,14 @@ async function renderFinanzasCharts(datos) {
 }
 
 /* ================= ÓRDENES ================= */
-let ordenesFiltro = null; // null (todas) | "activas" | "entregadas"
+let ordenesFiltro = null; // null (todas) | "activas" | "entregadas" | "sin-cobrar"
+const sinCobrar = (o) => o.estado === "entregado" && !o.finalizada && !o.anulada;
+function verOrdenesSinCobrar() {
+  ordenesFiltro = "sin-cobrar";
+  showView("ordenes");
+  document.querySelectorAll(".nav-item[data-view]").forEach(b => b.classList.toggle("active", b.dataset.view === "ordenes"));
+  renderOrdersList();
+}
 
 /* SYNC-7B · borrar una orden en modo nube: sin dinero → borrado suave SOLO admin, y la RPC devuelve al inventario
    los repuestos que salieron (anular_orden); cobrada → NO se borra, se anula (caja/crédito compensados), con PIN
@@ -3410,22 +3876,57 @@ async function anularOrdenNube(id) {
   renderDashboard();
 }
 
+/* 3.17.0 · «✏️ Corregir orden cobrada»: reabrir_orden (sync-17a) deshace el cobro —la caja lo compensa y el crédito de la orden se anula
+   con sus abonos— y la deja ENTREGADA SIN COBRAR: los renglones se corrigen y «Finalizar trabajo» la cobra otra vez (cobro nuevo,
+   numerado por la nube). Destructiva: PIN del propietario también para el admin; solo en línea, jamás a la cola. El stock no se toca. */
+function puedeCorregirOrdenCobrada(o) {
+  return !!o && finanzasNube() && !esMecanicoCuenta() && (currentUser?.rol === "admin" || currentUser?.rol === "cajero")
+    && !!o.finalizada && !o.anulada && !!o.uid;
+}
+async function reabrirOrdenNube(id) {
+  const o = await DB.get("ordenes", id);
+  if (!puedeCorregirOrdenCobrada(o)) return false;
+  if (!isOnline()) { toast("Corregir una orden cobrada necesita conexión: el PIN del propietario se valida en línea. No se cambió nada.", "off"); return false; }
+  const total = (o.items || []).reduce((s, it) => s + it.cantidad * it.precio, 0);
+  const credito = (await DB.getAll("creditos")).find((c) => c.ordenId === o.id && !c.anulado);
+  const aviso = credito
+    ? `Se deshace el cobro de ${money(total)} (la caja compensa lo abonado) y el crédito de ${money(credito.total)} se anula. Corriges los renglones y la vuelves a cobrar. Necesita el PIN del propietario.`
+    : `Se deshace el cobro de ${money(total)} (la caja lo compensa). Corriges los renglones y la vuelves a cobrar. Necesita el PIN del propietario.`;
+  if (!(await showConfirm(aviso, { titulo: "Corregir orden cobrada #" + id, textoOk: "Sí, corregir" }))) return false;
+  const motivo = await pedirMotivo("Corregir orden cobrada #" + id);
+  if (!motivo) return false;
+  const ok = await accionAutorizada((d) => syncFin.construir.reabrirOrden(d), { ordenUid: o.uid, motivo },
+    ["ordenes", "caja_movimientos", "creditos"], "Orden reabierta: corrígela y vuelve a cobrarla");
+  if (!ok) return false;
+  // lo que describía el cobro viejo es solo local (la nube ya lo limpió): sin esto, cobrar de contado dejaría la orden apuntando al
+  // crédito anulado
+  await updateOrder(id, (x) => { delete x.creditoId; delete x.margen; });
+  renderOrdersList();
+  renderDashboard();
+  if (currentOrderId === id) await openOrder(id);
+  return true;
+}
+alHacerClicUnaVez(document.getElementById("btnCorregirOrden"), async () => { await reabrirOrdenNube(currentOrderId); });
+
 async function renderOrdersList() {
   const [ordenesTodas, motos, clientes] = await Promise.all([DB.getAll("ordenes"), DB.getAll("motos"), DB.getAll("clientes")]);
   const ordenesAll = ordenesTodas.filter(o => !o.anulada);   // SYNC-7B: anulada = se conserva en la nube, no se lista
 
   const entregadasMes = ordenesAll.filter(o => o.estado === "entregado" && o.entregadoEn && sameMonth(new Date(o.entregadoEn), new Date()));
   const activas = ordenesAll.filter(o => o.estado !== "entregado");
+  const porCobrar = esMecanicoCuenta() ? [] : ordenesAll.filter(sinCobrar);
 
   renderWidgetRow("ordenesWidgetRow", [
     { ic: "orden", val: activas.length, lbl: "Activas", active: ordenesFiltro === "activas", onClick: () => { ordenesFiltro = ordenesFiltro === "activas" ? null : "activas"; renderOrdersList(); } },
     { ic: "check", val: entregadasMes.length, lbl: "Entregadas este mes", active: ordenesFiltro === "entregadas", onClick: () => { ordenesFiltro = ordenesFiltro === "entregadas" ? null : "entregadas"; renderOrdersList(); } },
+    ...(porCobrar.length || ordenesFiltro === "sin-cobrar" ? [{ ic: "alerta", val: porCobrar.length, lbl: "Sin cobrar", active: ordenesFiltro === "sin-cobrar", onClick: () => { ordenesFiltro = ordenesFiltro === "sin-cobrar" ? null : "sin-cobrar"; renderOrdersList(); } }] : []),
     { ic: "lista", val: ordenesAll.length, lbl: "Total", active: ordenesFiltro === null, onClick: () => { ordenesFiltro = null; renderOrdersList(); } },
   ]);
 
   let ordenes = ordenesAll;
   if (ordenesFiltro === "activas") ordenes = activas;
   else if (ordenesFiltro === "entregadas") ordenes = entregadasMes;
+  else if (ordenesFiltro === "sin-cobrar") ordenes = porCobrar;
 
   const list = document.getElementById("ordersList");
   if (!ordenes.length) {
@@ -3443,11 +3944,11 @@ async function renderOrdersList() {
     const moto = motoPorId.get(o.motoId);
     const cliente = clientePorId.get(o.clienteId);
     const total = (o.items || []).reduce((s, it) => s + it.cantidad * it.precio, 0);
-    const foto = (o.fotos || [])[0];
+    const foto = (o.fotos || []).find((f) => !esRutaFoto(f)), mini = foto ? null : (o.fotosNube || []).find(esRutaFoto);
     return `
       <div class="order-row" data-id="${o.id}">
-        ${foto ? `<img class="order-thumb" src="${foto}" loading="lazy" decoding="async" alt="">` : `<div class="order-thumb">🏍️</div>`}
-        <span class="pill ${o.estado}">${STAGES.find(s => s.key === o.estado)?.label ?? o.estado}${o.finalizada ? " ✓" : ""}</span>
+        ${foto ? `<img class="order-thumb" src="${foto}" loading="lazy" decoding="async" alt="">` : `<div class="order-thumb"${mini ? ` data-foto-mini="${esc(mini)}"` : ""}>🏍️</div>`}
+        <span class="pill ${o.estado}">${STAGES.find(s => s.key === o.estado)?.label ?? o.estado}${o.finalizada ? " ✓" : ""}</span>${!esMecanicoCuenta() && sinCobrar(o) ? `<span class="mant-badge due" data-sin-cobrar>Sin cobrar</span>` : ""}
         <div class="order-info">
           <div class="moto">${esc(moto ? `${moto.marca} ${moto.modelo}` : "Moto")} <span class="cliente">— ${esc(cliente?.nombre ?? "cliente")}</span></div>
           <div class="meta">placa ${esc(moto?.placa || "s/p")} · orden #${o.id}${o.citaId ? ' · <span class="mant-badge soon">📅 Desde cita</span>' : ""}</div>
@@ -3458,6 +3959,7 @@ async function renderOrdersList() {
       </div>`;
   }).join("") + verMasLista("ordenes", totalOrdenes);
   conectarVerMas(list, "ordenes", renderOrdersList);
+  observarMinis(list);
   list.querySelectorAll(".order-row").forEach(row => {
     row.addEventListener("click", (e) => {
       if (e.target.closest("[data-del]")) return;
@@ -3528,22 +4030,40 @@ async function openOrder(id) {
   showView("detalle");
 }
 
-/* Las fotos del Taller son locales (base64, sin cambios de SYNC-6 — ver la cabecera de sync-mappers.js: el
-   Taller no sincroniza fotos todavía). Las de Mi Trabajo viven en Storage y NUNCA con URL pública permanente
-   (SYNC-6 sección 10): se pide una firmada, de corta duración, cada vez que se abre la orden. */
+/* Miniaturas de la lista con foto en la nube: se piden solo al acercarse a la pantalla (una lista larga no gasta datos de más). */
+const observadorMinis = typeof IntersectionObserver === "function" ? new IntersectionObserver((entradas) => {
+  for (const e of entradas) {
+    if (!e.isIntersecting) continue;
+    observadorMinis.unobserve(e.target);
+    urlDeFoto(e.target.dataset.fotoMini).then((u) => {
+      if (!u || !e.target.isConnected) return;
+      const img = new Image(); img.className = "order-thumb"; img.alt = ""; img.decoding = "async";
+      img.onload = () => e.target.replaceWith(img); img.src = u;
+    });
+  }
+}, { rootMargin: "150px" }) : null;
+function observarMinis(lista) { if (observadorMinis) { observadorMinis.disconnect(); lista.querySelectorAll("[data-foto-mini]").forEach((d) => observadorMinis.observe(d)); } }
+
+/* Las fotos de la nube viven en Storage y NUNCA con URL pública permanente (SYNC-6 sección 10): se pide una firmada, de corta duración.
+   En el Taller se juntan con las que sigan guardadas solo en este teléfono (base64, de 3.17.0 o antes). */
 async function renderDetalleFotos(o) {
   const cont = document.getElementById("detalleFotos");
   if (!esMecanicoCuenta()) {
-    // fotos tomadas en ESTE Taller (en el dispositivo) + 3.15 (Bloque 8) la evidencia que subieron los mecánicos (Storage, URL firmada)
-    const propias = (o.fotos || []).map(src => `<img src="${src}" decoding="async" alt="Foto de la orden">`).join("");
-    const nube = (o.fotosNube || []).filter(esRutaFoto);
+    await leerFotosSubiendo();
+    if (currentOrderId !== o.id) return;
+    const propias = (o.fotos || []).map(src => `<img src="${src}" decoding="async" alt="Foto de la orden" data-ver-foto>`).join("");
+    const nube = rutasDeFotos(o, "avance");
     if (!nube.length) { cont.innerHTML = propias; return; }
-    cont.innerHTML = propias + `<p class="meta" style="margin:0;" data-fotos-nube="cargando">Cargando fotos del mecánico…</p>`;
-    const ordenAhora = o.id;
-    const urls = await Promise.all(nube.map(obtenerUrlFotoFirmada));
-    if (currentOrderId !== ordenAhora) return;   // la persona ya abrió otra orden
-    cont.innerHTML = propias + (urls.filter(Boolean).map(u => `<img src="${esc(u)}" decoding="async" alt="Foto del mecánico" data-foto-nube="1">`).join("")
-      || `<p class="meta" style="margin:0;">No se pudieron cargar las ${nube.length} foto${nube.length === 1 ? "" : "s"} del mecánico (sin conexión o sin permiso).</p>`);
+    const turno = cont.dataset.turno = String(Number(cont.dataset.turno || 0) + 1);
+    if (!cont.querySelector("[data-foto-nube]") || cont.dataset.orden !== String(o.id)) cont.innerHTML = propias + `<p class="meta" style="margin:0;" data-fotos-nube="cargando">Cargando fotos…</p>`;
+    cont.dataset.orden = String(o.id);
+    const urls = await Promise.all(nube.map(urlDeFoto));
+    if (currentOrderId !== o.id || cont.dataset.turno !== turno) return;   // ya se abrió otra orden o hay un repintado más nuevo
+    const fallan = urls.filter((u) => !u).length;
+    cont.innerHTML = propias + nube.map((path, i) => !urls[i] ? "" : `<span class="foto-orden"><img src="${esc(urls[i])}" decoding="async" alt="Foto de la orden" data-foto-nube="1" data-ver-foto>${estaSubiendo(path)
+      ? `<span class="foto-subiendo">Subiendo…</span>` : esAdmin() ? `<button type="button" class="foto-quitar" data-quitar-foto-nube="${esc(path)}" aria-label="Quitar esta foto">✕</button>` : ""}</span>`).join("")
+      + (fallan ? `<p class="meta" style="margin:0;">No se pudo cargar ${fallan} foto${fallan === 1 ? "" : "s"} (sin conexión o sin permiso).</p>` : "");
+    cont.querySelectorAll("[data-quitar-foto-nube]").forEach((b) => b.addEventListener("click", () => quitarFotoNube(o, "avance", b.dataset.quitarFotoNube)));
     return;
   }
   cont.innerHTML = `<p class="meta" style="margin:0;">Cargando fotos…</p>`;
@@ -3650,6 +4170,7 @@ function bloquearCamposSiEntregada(o) {
 
 function updateActionBar(o) {
   const isLast = o.estado === STAGES[STAGES.length - 1].key;
+  document.getElementById("btnCorregirOrden").style.display = puedeCorregirOrdenCobrada(o) ? "inline-flex" : "none";
   const btnAvanzar = document.getElementById("btnAvanzar");
   const btnRetroceder = document.getElementById("btnRetroceder");
   const btnFactura = document.getElementById("btnImprimirFactura");
@@ -3693,7 +4214,7 @@ function updateActionBar(o) {
     badge.style.display = "none";
     btnRetroceder.style.display = "inline-flex";
     btnAvanzar.style.display = "inline-flex";
-    btnAvanzar.textContent = isLast ? "Finalizar trabajo y guardar registro" : "Avanzar a la siguiente etapa →";
+    btnAvanzar.textContent = isLast ? textoFinalizar(o).boton : "Avanzar a la siguiente etapa →";
   }
 }
 
@@ -3717,6 +4238,71 @@ function renderStageTracker(estado, finalizada) {
       toast(`Etapa: ${STAGES[i].label}`);
       openOrder(o.id);
     });
+  });
+}
+
+/* 3.17.1 (pedido 12) · EL COBRO DE UNA ORDEN, SIN ENGAÑOS
+   Antes, con la orden YA finalizada seguían editables «Tipo de cobro» y «¿Abonó algo?»: solo cambiaban datos de este teléfono, la
+   pantalla decía «Queda debiendo L 730» y el crédito no existía (la nube la había cobrado de contado). Ahora:
+     · finalizada → solo lectura, con lo que registró la NUBE; si en el teléfono quedó un «crédito» que nunca existió, se dice;
+     · sin finalizar → se dice que falta, y el botón lleva escrito lo que va a pasar. */
+async function cobroDeLaOrden(o) {
+  let sinCredito = false;
+  if (o.finalizada && !o.cobroNube && o.tipoCobro === "credito" && finanzasNube()) {
+    const [creditos, ops] = await Promise.all([DB.getAll("creditos"), syncBd.outbox.todos().catch(() => null)]);
+    // con el cobro todavía en la cola (o sin poder leerla) no se afirma nada
+    sinCredito = !!ops && !ops.some((x) => x.rpc === "finalizar_orden" && x.params?.p_orden_id === o.uid) && !creditos.some((c) => c.ordenId === o.id);
+  }
+  return FinanzasCalc.cobroOrden(o, { sinCredito });
+}
+const METODO_PAGO_TXT = { efectivo: "efectivo", transferencia: "transferencia", tarjeta: "tarjeta" };
+function htmlCobroRegistrado(c, o) {
+  const metodo = METODO_PAGO_TXT[c.metodo] || c.metodo;
+  const linea = c.tipo === "credito"
+    ? `💳 Crédito · abonó <b>${money(c.abono)}</b>${c.abono > 0 ? ` en ${esc(metodo)}` : ""} · quedó debiendo <b>${money(c.saldo)}</b>`
+    : `💵 Contado · <b>${money(c.total)}</b> en ${esc(metodo)}`;
+  return `<div class="card" data-cobro-registrado="${c.tipo}">
+        <h4 class="font-display" style="font-size:0.95rem; margin-bottom:0.4rem;">Cobro registrado</h4>
+        <p style="margin:0 0 0.4rem;">${linea}</p>
+        ${c.tipo === "credito" ? `<p class="hint" style="margin:0;">Los pagos siguientes se anotan en Créditos.</p>` : ""}
+        ${c.perdido ? `<p class="aviso-cobro" data-cobro-perdido>⚠ En este teléfono se marcó «Crédito» con abono de ${money(c.perdido.abono)} después de cobrarla. Ese crédito no se registró: la caja tiene ${money(c.total)}.
+          ${c.perdido.saldo > 0 ? `Si el cliente todavía debe ${money(c.perdido.saldo)}, corrige la orden y cóbrala a crédito.` : ""}</p>` : ""}
+        ${puedeCorregirOrdenCobrada(o) ? `<button type="button" class="btn ghost small" id="btnCobroCorregir">✏️ ¿Se cobró mal? Corregir</button>` : ""}
+      </div>`;
+}
+/* Lo que hará «Finalizar», en palabras: en el botón y otra vez, con los montos, al confirmar. */
+function textoFinalizar(o) {
+  const c = FinanzasCalc.cobroOrden({ ...o, finalizada: false });
+  if (!(c.total > 0)) return { boton: "Finalizar trabajo sin cobro", aviso: "Esta orden no tiene nada que cobrar. Se cierra sin mover la caja." };
+  if (c.tipo === "contado") return { boton: `Cobrar ${money(c.total)} de contado y finalizar`,
+    aviso: `El cliente pagó TODO: ${money(c.total)} en ${METODO_PAGO_TXT[o.metodoPago] || "efectivo"}. Ese dinero entra a la caja. Si queda debiendo algo, cancela y elige «Crédito».` };
+  if (!(c.saldo > 0)) return { boton: `Cobrar ${money(c.total)} y finalizar`, aviso: `El abono cubre todo el total: entran ${money(c.abono)} a la caja y no queda saldo.` };
+  return { boton: c.abono > 0 ? `Registrar abono de ${money(c.abono)} y crédito de ${money(c.saldo)}` : `Registrar crédito de ${money(c.saldo)}`,
+    aviso: c.abono > 0 ? `Entran ${money(c.abono)} a la caja y el cliente queda debiendo ${money(c.saldo)} en Créditos.` : `No entra dinero a la caja. El cliente queda debiendo ${money(c.saldo)} en Créditos.` };
+}
+function pintarBotonFinalizar(o) { document.getElementById("btnAvanzar").textContent = textoFinalizar(o).boton; }
+function conectarCobroEntrega(o, total) {
+  document.getElementById("entregaMetodoPago").addEventListener("change", (e) => {
+    updateOrder(o.id, ord => { ord.metodoPago = e.target.value; });
+  });
+  document.getElementById("entregaTipoCobro").querySelectorAll(".seg-opt").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const tipo = btn.dataset.tipo;
+      const ord = await updateOrder(o.id, x => { x.tipoCobro = tipo; });
+      renderStageContent(ord); updateActionBar(ord);
+    });
+  });
+  document.getElementById("entregaAbono").addEventListener("input", (e) => {
+    const abono = Number(e.target.value) || 0;
+    document.getElementById("entregaSaldo").textContent = money(Math.max(0, total - abono));
+    pintarBotonFinalizar({ ...o, tipoCobro: "credito", abonoInicial: abono });
+    document.getElementById("entregaAbonoMetodoBox").style.display = abono > 0 ? "block" : "none";
+  });
+  document.getElementById("entregaAbono").addEventListener("change", (e) => {
+    updateOrder(o.id, ord => { ord.abonoInicial = Number(e.target.value) || 0; });
+  });
+  document.getElementById("entregaAbonoMetodo").addEventListener("change", (e) => {
+    updateOrder(o.id, ord => { ord.abonoMetodo = e.target.value; });
   });
 }
 
@@ -3795,13 +4381,15 @@ async function renderStageContent(o) {
   } else if (o.estado === "entregado") {
     const total = (o.items || []).reduce((s, it) => s + it.cantidad * it.precio, 0);
     const esCredito = o.tipoCobro === "credito";
+    const cobro = await cobroDeLaOrden(o);
     const garantiaDias = o.garantiaDias ?? 30;
     const venceEn = o.entregadoEn ? o.entregadoEn + garantiaDias * 86400000 : null;
     const vigente = !venceEn || Date.now() <= venceEn;
     const fechaVence = venceEn ? FechaNegocio.fecha(venceEn) : "—";
-    el.innerHTML = `
+    el.innerHTML = (cobro.registrado ? htmlCobroRegistrado(cobro, o) : `
       <div class="card">
-        <h4 class="font-display" style="font-size:0.95rem; margin-bottom:0.4rem;">Entregada</h4>
+        <h4 class="font-display" style="font-size:0.95rem; margin-bottom:0.4rem;">Entregada · falta registrar el cobro</h4>
+        <p class="aviso-cobro" data-cobro-pendiente role="status">⚠ Todavía no hay nada en la caja ni en Créditos. Elige cómo pagó y toca el botón de abajo.</p>
         <p style="color:var(--text-muted); margin-bottom:0.6rem;">Total a cobrar: <b style="color:var(--text);">${money(total)}</b>. Imprime la factura con el botón de abajo antes de despedir al cliente.</p>
         <label>Tipo de cobro</label>
         <div class="seg-toggle" id="entregaTipoCobro" style="max-width:320px;">
@@ -3828,9 +4416,9 @@ async function renderStageContent(o) {
             </select>
           </div>
           <div class="saldo-aviso" style="max-width:320px;"><span>Queda debiendo</span><b id="entregaSaldo">${money(Math.max(0, total - (o.abonoInicial || 0)))}</b></div>
-          <p class="hint" style="margin:0;">Al finalizar el trabajo se creará la factura pendiente en Créditos.</p>
+          <p class="hint" style="margin:0;">El crédito y el abono se registran al tocar el botón de abajo; antes no.</p>
         </div>
-      </div>
+      </div>`) + `
       <div class="card" style="margin-top:1rem;">
         <h4 class="font-display" style="font-size:0.95rem; margin-bottom:0.4rem;">Garantía</h4>
         <div class="field-row" style="grid-template-columns:1fr 1fr;">
@@ -3843,27 +4431,8 @@ async function renderStageContent(o) {
         </div>
         <button class="btn wa small" id="btnEnviarGarantiaWA" style="margin-top:0.4rem;">Enviar nota de garantía por WhatsApp</button>
       </div>`;
-    document.getElementById("entregaMetodoPago").addEventListener("change", (e) => {
-      updateOrder(o.id, ord => { ord.metodoPago = e.target.value; });
-    });
-    document.getElementById("entregaTipoCobro").querySelectorAll(".seg-opt").forEach(btn => {
-      btn.addEventListener("click", async () => {
-        const tipo = btn.dataset.tipo;
-        const ord = await updateOrder(o.id, x => { x.tipoCobro = tipo; });
-        renderStageContent(ord);
-      });
-    });
-    document.getElementById("entregaAbono").addEventListener("input", (e) => {
-      const abono = Number(e.target.value) || 0;
-      document.getElementById("entregaSaldo").textContent = money(Math.max(0, total - abono));
-      document.getElementById("entregaAbonoMetodoBox").style.display = abono > 0 ? "block" : "none";
-    });
-    document.getElementById("entregaAbono").addEventListener("change", (e) => {
-      updateOrder(o.id, ord => { ord.abonoInicial = Number(e.target.value) || 0; });
-    });
-    document.getElementById("entregaAbonoMetodo").addEventListener("change", (e) => {
-      updateOrder(o.id, ord => { ord.abonoMetodo = e.target.value; });
-    });
+    if (!cobro.registrado) conectarCobroEntrega(o, total);
+    document.getElementById("btnCobroCorregir")?.addEventListener("click", () => document.getElementById("btnCorregirOrden").click());
     document.getElementById("garantiaDiasInput").addEventListener("change", async (e) => {
       const dias = Number(e.target.value) || 0;
       const ord = await updateOrder(o.id, x => { x.garantiaDias = dias; });
@@ -3907,7 +4476,8 @@ function etiquetaStockRenglon(it) {
 }
 
 /* 3.16 · Los renglones se corrigen en CUALQUIER etapa mientras la orden no esté cobrada (el servidor solo los cierra con
-   finalizada/anulada: editar_item_orden y quitar_item_orden, sync-15b). Ya cobrada se ven en solo lectura: corregirla es anularla. */
+   finalizada/anulada: editar_item_orden y quitar_item_orden, sync-15b). Ya cobrada se ven en solo lectura: para corregirla se reabre
+   (3.17.0 · «Corregir orden cobrada», reabrirOrdenNube) o se anula. */
 function puedeCorregirRenglones(o) {
   return !esMecanicoCuenta() && !o.finalizada && !o.anulada;
 }
@@ -3930,7 +4500,9 @@ async function renderPresupuestoStage(o, { anexar = false, soloLectura = false }
       </div>
       ${esMecanicoCuenta() ? "" : htmlFotosPresupuesto(o)}
       ${soloLectura
-        ? `<p class="hint" style="margin:0.7rem 0 0;">La orden ya se cobró: para corregirla hay que anularla (PIN del propietario).</p>`
+        ? `<p class="hint" style="margin:0.7rem 0 0;">${puedeCorregirOrdenCobrada(o)
+            ? "La orden ya se cobró: para corregirla usa «✏️ Corregir orden cobrada» (PIN del propietario)."
+            : "La orden ya se cobró: para corregirla hay que anularla (PIN del propietario)."}</p>`
         : `<button class="btn small" id="btnAgregarItem" style="margin-top:0.7rem;">+ Agregar mano de obra o repuesto</button>
       <div id="aprobacionBox" style="margin-top:1rem; padding-top:1rem; border-top:1px solid var(--line);"></div>`}
     </div>`;
@@ -4039,7 +4611,7 @@ async function pintarAprobacion(o) {
       pintarAprobacion(await DB.get("ordenes", o.id));
     };
     // 3.16.1 (cambio 10): con fotos del presupuesto que el cliente no ha visto, se mandan junto con el texto
-    if (fotosPresupuestoNuevas(ord).length) { abrirProgresoFotos(ord, cliente, texto, ord.fotosPresupuesto, opcionesFotosPresupuesto(ord, marcarEnviado)); return; }
+    if (fotosPresupuestoNuevas(ord).length) { abrirProgresoFotos(ord, cliente, texto, fotosDelPresupuesto(ord), opcionesFotosPresupuesto(ord, marcarEnviado)); return; }
     if (!navegarWA(abrirVentanaWA(), cliente.telefono, texto)) return;
     marcarEnviado();
     toast(`WhatsApp abierto con el presupuesto para ${cliente.nombre} — falta pulsar enviar`);
@@ -4126,7 +4698,7 @@ function pintarPresupuestoModificado(o, est) {
     const { o: ord, moto, cliente } = currentOrderCache;
     const texto = textoPresupuesto(ord, moto, cliente, ref);
     const listo = () => { guardarPresupuestoComunicado(ord, ord.items); document.getElementById("presupuestoModificado")?.remove(); };
-    if (fotosPresupuestoNuevas(ord).length) { abrirProgresoFotos(ord, cliente, texto, ord.fotosPresupuesto, opcionesFotosPresupuesto(ord, listo)); return; }
+    if (fotosPresupuestoNuevas(ord).length) { abrirProgresoFotos(ord, cliente, texto, fotosDelPresupuesto(ord), opcionesFotosPresupuesto(ord, listo)); return; }
     if (!navegarWA(abrirVentanaWA(), cliente.telefono, texto)) return;
     listo();
     toast(`WhatsApp abierto con el presupuesto actualizado para ${cliente.nombre} — falta pulsar enviar`);
@@ -4138,20 +4710,22 @@ function pintarPresupuestoModificado(o, est) {
 }
 
 /* 3.16.1 (cambio 10) · fotos del presupuesto (la pieza dañada, el repuesto nuevo…) para que el cliente las vea. Van aparte de las
-   fotos del avance (o.fotosPresupuesto, en este dispositivo como las demás fotos del Taller) y se mandan con el presupuesto por el
+   fotos del avance (o.fotosPresupuesto en este dispositivo; 3.17.1: o.fotosPresupuestoNube, en la nube) y se mandan con el presupuesto por el
    menú de compartir, sin repetir las ya enviadas (marca propia «presupuesto:<orden>»). */
 const llaveFotosPresupuesto = (o) => "presupuesto:" + llaveFotosAvance(o);
-const fotosPresupuestoNuevas = (o) => FotosAvance.pendientes(o.fotosPresupuesto || [], FotosAvance.enviadasDe(llaveFotosPresupuesto(o)));
+const fotosDelPresupuesto = (o) => [...(o.fotosPresupuesto || []), ...rutasDeFotos(o, "presupuesto")];
+const fotosPresupuestoNuevas = (o) => FotosAvance.pendientes(fotosDelPresupuesto(o), FotosAvance.enviadasDe(llaveFotosPresupuesto(o)));
 function opcionesFotosPresupuesto(o, alEnviar) {
   return { llave: llaveFotosPresupuesto(o), titulo: "Presupuesto por WhatsApp", tituloCompartir: `Presupuesto de la orden #${o.id}`, archivo: `presupuesto-orden-${o.id}`, alEnviar };
 }
 function htmlFotosPresupuesto(o) {
-  const fotos = o.fotosPresupuesto || [];
+  const fotos = o.fotosPresupuesto || [], nube = rutasDeFotos(o, "presupuesto");
   return `<div id="presupuestoFotos" style="margin-top:0.9rem;">
       <b style="display:block; margin-bottom:0.2rem;">Fotos del presupuesto</b>
       <p class="hint" style="margin:0 0 0.5rem;">La pieza dañada, el repuesto nuevo… Se mandan junto con el presupuesto por WhatsApp.</p>
-      ${fotos.length ? `<div class="prog-fotos">${fotos.map((src, i) => `<div class="prog-foto"><img src="${esc(src)}" alt="Foto ${i + 1} del presupuesto">
-        <button type="button" class="btn ghost small danger" data-quitar-foto-presu="${i}" aria-label="Quitar la foto ${i + 1}" style="width:100%; border-radius:0;">Quitar</button></div>`).join("")}</div>` : ""}
+      ${fotos.length || nube.length ? `<div class="prog-fotos">${fotos.map((src, i) => `<div class="prog-foto"><img src="${esc(src)}" alt="Foto ${i + 1} del presupuesto" data-ver-foto>
+        <button type="button" class="btn ghost small danger" data-quitar-foto-presu="${i}" aria-label="Quitar la foto ${i + 1}" style="width:100%; border-radius:0;">Quitar</button></div>`).join("")}${nube.map((path, i) => `<div class="prog-foto"><img data-foto-ruta="${esc(path)}" alt="Foto ${fotos.length + i + 1} del presupuesto" data-ver-foto>
+        ${estaSubiendo(path) ? `<span class="prog-foto-estado">Subiendo…</span>` : esAdmin() ? `<button type="button" class="btn ghost small danger" data-quitar-foto-nube="${esc(path)}" aria-label="Quitar la foto ${fotos.length + i + 1}" style="width:100%; border-radius:0;">Quitar</button>` : ""}</div>`).join("")}</div>` : ""}
       <label class="btn" for="inputFotosPresupuesto" style="cursor:pointer;">📷 Fotos para el presupuesto</label>
       <input type="file" id="inputFotosPresupuesto" accept="image/*" multiple style="display:none;">
     </div>`;
@@ -4162,12 +4736,13 @@ function conectarFotosPresupuesto(o) {
   input.addEventListener("change", async (e) => {
     const files = Array.from(e.target.files || []);
     if (!files.length) return;
-    const urls = await Promise.all(files.map(fotoLocal));
-    await updateOrder(o.id, (x) => { x.fotosPresupuesto = (x.fotosPresupuesto || []).concat(urls); });
+    await agregarFotosTaller(o.id, files, "presupuesto");
     e.target.value = "";
     toast(files.length === 1 ? "Foto agregada al presupuesto" : `${files.length} fotos agregadas al presupuesto`);
-    openOrder(o.id);
+    await repintarFotosOrden();
   });
+  document.querySelectorAll("#presupuestoFotos img[data-foto-ruta]").forEach((img) => urlDeFoto(img.dataset.fotoRuta).then((u) => { if (u) img.src = u; }));
+  document.querySelectorAll("#presupuestoFotos [data-quitar-foto-nube]").forEach((b) => b.addEventListener("click", () => quitarFotoNube(o, "presupuesto", b.dataset.quitarFotoNube)));
   document.querySelectorAll("#presupuestoFotos [data-quitar-foto-presu]").forEach((btn) => btn.addEventListener("click", async () => {
     if (!(await showConfirm("La foto se quita del presupuesto.", { titulo: "¿Quitar la foto?", textoOk: "Quitar" }))) return;
     const i = Number(btn.dataset.quitarFotoPresu);
@@ -4429,7 +5004,8 @@ alHacerClicUnaVez(document.getElementById("btnCrearOrden"), async () => {
   }
 
   const fotoFile = document.getElementById("ordenFoto").files[0];
-  const fotos = fotoFile ? [await fotoLocal(fotoFile)] : [];
+  const fotoNube = !!fotoFile && fotosTallerNube();   // 3.17.1: con nube, la foto entra a la cola cuando la orden ya tiene identidad
+  const fotos = fotoFile && !fotoNube ? [await fotoLocal(fotoFile)] : [];
 
   const cita = citaPendienteDeConvertir;
   const id = await DB.save("ordenes", {
@@ -4446,6 +5022,7 @@ alHacerClicUnaVez(document.getElementById("btnCrearOrden"), async () => {
     creadoEn: Date.now(),
   });
   markDirty();
+  if (fotoNube) await agregarFotosTaller(id, [fotoFile], "avance").catch((e) => toast("La orden se guardó, pero la foto no: " + (e?.message || e), "off"));
 
   if (cita) {
     await DB.save("citas", { ...cita, estado: "atendida", ordenId: id, cerradaEn: Date.now() });
@@ -4481,7 +5058,7 @@ document.getElementById("btnVolverOrdenes").addEventListener("click", async () =
    creación del crédito fallaba la orden quedaba cerrada, el cliente debiendo, y
    ni un solo registro de esa deuda en el sistema. */
 alHacerClicUnaVez(document.getElementById("btnAvanzar"), async () => {
-  const o = await DB.get("ordenes", currentOrderId);
+  let o = await DB.get("ordenes", currentOrderId);
   const idx = STAGES.findIndex(s => s.key === o.estado);
   /* El mecánico va por su propio carril: un paso, el que le toca, y jamás
      hasta "entregado". Sale antes de llegar al bloque de cobro. */
@@ -4499,6 +5076,18 @@ alHacerClicUnaVez(document.getElementById("btnAvanzar"), async () => {
       openOrder(o.id);
       return;
     }
+    /* 3.17.1 (pedido 12): el abono que se ve en pantalla es el que se cobra, aunque su «change» todavía no haya terminado de guardarse;
+       y nada se cobra sin leer antes el monto. «Contado» es lo que sale elegido: jamás se registra por omisión. */
+    const campoAbono = document.getElementById("entregaAbono");
+    if (campoAbono && o.tipoCobro === "credito") {
+      const abonoEscrito = Number(campoAbono.value) || 0;
+      if (abonoEscrito < 0) { toast("El abono no puede ser negativo", "off"); return; }
+      if (abonoEscrito !== (Number(o.abonoInicial) || 0)) o = await updateOrder(o.id, x => { x.abonoInicial = abonoEscrito; });
+      const tope = (o.items || []).reduce((s, it) => s + it.cantidad * it.precio, 0);
+      if (abonoEscrito > tope + 0.01) { toast(`El abono no puede ser mayor al total (${money(tope)})`, "off"); return; }
+    }
+    const t = textoFinalizar(o);
+    if (!(await showConfirm(t.aviso, { titulo: "Registrar el cobro de la orden #" + o.id, textoOk: "Sí, registrar", textoCancelar: "Volver" }))) return;
 
     const total = (o.items || []).reduce((s, it) => s + it.cantidad * it.precio, 0);
     // costo sellado al agregar cada repuesto; el inventario solo se consulta
@@ -4556,6 +5145,7 @@ alHacerClicUnaVez(document.getElementById("btnAvanzar"), async () => {
       x.finalizadoEn = Date.now();
       x.margen = margen;
       if (creditoIdCreado) x.creditoId = creditoIdCreado;
+      else delete x.creditoId;   // 3.17.0: una orden reabierta y cobrada de contado no conserva el crédito anulado
     });
     registrarAuditoria("finalizar", "ordenes", ord.id, `${money(total)} · ${o.tipoCobro === "credito" ? `crédito #${creditoIdCreado}` : "contado"}`);
     encolarSync("ordenes", ord.id, "finalizar", null);
@@ -4605,9 +5195,8 @@ document.getElementById("inputKm").addEventListener("change", async (e) => {
    SYNC-6: en Mi Trabajo las fotos NUNCA viajan en base64 — se comprimen (máx. ~1600px, JPEG) y se suben a
    Storage; el PUT mismo es el chequeo de "¿sigue siendo mía esta orden?" (taller_sube_media, SYNC-2). Sin
    conexión se quedan en bd.blobs (encolar()) como Blob, nunca como texto, y se reintentan solas al volver la
-   red (flushFotosPendientes, más arriba) o la próxima vez que se abra esta pantalla. El Taller sigue exactamente
-   igual que siempre: base64 local, sin subir a ningún lado todavía (eso queda fuera de SYNC-6, ver
-   sync-mappers.js). */
+   red (flushFotosPendientes, más arriba) o la próxima vez que se abra esta pantalla. El Taller (3.17.1) usa la misma
+   cola: ver «FOTOS DEL TALLER EN LA NUBE». */
 document.getElementById("inputFotos").addEventListener("change", async (e) => {
   const files = Array.from(e.target.files || []);
   if (!files.length) return;
@@ -4628,10 +5217,10 @@ document.getElementById("inputFotos").addEventListener("change", async (e) => {
     openOrder(currentOrderId);
     return;
   }
-  const urls = await Promise.all(files.map(fotoLocal));
-  const o = await updateOrder(currentOrderId, ord => { ord.fotos = (ord.fotos || []).concat(urls); });
+  const ordenId = currentOrderId;
+  try { await agregarFotosTaller(ordenId, files, "avance"); } catch (err) { toast("No se pudo guardar la foto: " + (err?.message || err), "off"); }
   e.target.value = "";
-  openOrder(o.id);
+  await repintarFotosOrden();
 });
 
 /* ==== 3.15 · Bloque 2 · renglones de presupuesto (cotización y orden): tipo, precio y secciones ====
@@ -4894,7 +5483,7 @@ function textoProgreso(o, moto, cliente) {
 function llaveFotosAvance(o) { return o.uid || "local:" + o.id; }
 function fotosDeLaOrden(o) {
   // las del Taller (base64 en el dispositivo; en Mi Trabajo, rutas) + la evidencia de los mecánicos (rutas de Storage)
-  return [...(o.fotos || []), ...(o.fotosNube || []).filter(esRutaFoto)];
+  return [...(o.fotos || []), ...rutasDeFotos(o, "avance")];
 }
 
 document.getElementById("btnEnviarProgresoWA").addEventListener("click", () => {
@@ -4909,15 +5498,6 @@ document.getElementById("btnEnviarProgresoWA").addEventListener("click", () => {
 });
 
 let progresoFotos = null;   // { o, cliente, texto, fotos: [{ src, clave, enviada, archivo, error }] }
-
-function dataUrlABlob(url) {
-  const [cab, datos] = url.split(",");
-  const tipo = (cab.match(/^data:([^;,]+)/i) || [])[1] || "image/jpeg";
-  const bin = /;base64/i.test(cab) ? atob(datos) : decodeURIComponent(datos);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new Blob([bytes], { type: tipo });
-}
 
 /* 3.16.1: la misma ventana sirve para el presupuesto (cambio 10) con `opciones` = { llave, titulo, tituloCompartir, archivo, alEnviar }. */
 function abrirProgresoFotos(o, cliente, texto, fotos, opciones = {}) {
@@ -4948,9 +5528,9 @@ async function prepararArchivosProgreso(ctx) {
   await Promise.all(ctx.fotos.map(async (f, i) => {
     try {
       let blob;
-      if (/^data:/i.test(f.src)) blob = dataUrlABlob(f.src);
+      if (/^data:/i.test(f.src)) blob = FotosMigrar.dataUrlABlob(f.src);
       else {
-        const url = await obtenerUrlFotoFirmada(f.src);
+        const url = await urlDeFoto(f.src);
         if (!url) throw new Error("sin URL");
         blob = await (await fetch(url)).blob();
         const img = document.querySelector(`#progFotosLista img[data-i="${i}"]`);
@@ -5900,6 +6480,22 @@ let citasFiltro = null; // null | "hoy" | "semana" | "sinRecordatorio" | "histor
 // citas viejas de las que nadie sabe en qué terminaron.
 function citaCerrada(c) { return c.estado === "atendida" || c.estado === "ausente"; }
 
+/* 3.17.1: nombre de quien agendó una cita desde Mi Trabajo. Se lee de perfiles en segundo plano (como mucho cada minuto) y se usa lo
+   último que se supo: sin red sigue diciendo «un mecánico», nunca deja la lista esperando. */
+const nombresPerfilesCita = new Map();
+let nombresPerfilesCitaEn = 0;
+function nombrePerfilCita(uid) {
+  if (Date.now() - nombresPerfilesCitaEn > 60000 && syncRest) {
+    nombresPerfilesCitaEn = Date.now();
+    syncRest.seleccionar("perfiles", { select: "id,nombre", limite: 500 }).then((r) => {
+      if (!r.ok || !Array.isArray(r.datos)) return;
+      let nuevo = false;
+      for (const p of r.datos) { if (nombresPerfilesCita.get(p.id) !== p.nombre) { nombresPerfilesCita.set(p.id, p.nombre); nuevo = true; } }
+      if (nuevo && document.getElementById("view-citas")?.classList.contains("active")) renderCitasList();
+    }).catch(() => {});
+  }
+  return (uid && nombresPerfilesCita.get(uid)) || "un mecánico";
+}
 async function renderCitasList() {
   const [citasAll, clientes] = await Promise.all([DB.getAll("citas"), DB.getAll("clientes")]);
 
@@ -5990,7 +6586,7 @@ async function renderCitasList() {
       <div class="cita-row${citaCerrada(c) ? " cita-cerrada" : ""}" data-id="${c.id}">
         <div class="cita-when"><div class="d">${label}</div><div class="t">${FechaNegocio.hora(dt)}</div></div>
         <div class="cita-info">
-          <div class="who">${esc(nombre)} ${c.origen === "web" ? '<span class="mant-badge soon">Desde la web</span>' : ""} ${etiqueta}</div>
+          <div class="who">${esc(nombre)} ${c.origen === "web" ? '<span class="mant-badge soon">Desde la web</span>' : ""}${c.origen === "mecanico" ? ` <span class="mant-badge soon" data-agendada-por>Agendada por ${esc(nombrePerfilCita(c.creadoPorUid))}</span>` : ""} ${etiqueta}</div>
           <div class="meta">${esc(c.motivo || "Sin motivo especificado")} · mecánico: ${esc(c.mecanico)}</div>
         </div>
         <div class="cita-acciones">${acciones}</div>
@@ -6735,8 +7331,25 @@ alHacerClicUnaVez(document.getElementById("btnGuardarCliente"), async () => {
 /* ================= INVENTARIO ================= */
 let inventarioFiltro = null; // null | "stockBajo"
 
+/* 3.17 · entradas de mercancía que esperan la señal. La existencia local es SIEMPRE la de la nube (aquí nunca se suma), pero lo que
+   llegó y ya está en la cola se ve como «+N pendiente» y el TPV lo cuenta como disponible: la venta sin conexión ya la acepta la nube
+   (a lo sumo queda en revisión). Clave: uid del repuesto en la nube. Lo rechazado no cuenta. */
+async function entradasPendientes() {
+  const m = new Map();
+  if (!finanzasNube() || !syncBd) return m;
+  let ops = [];
+  try { ops = await syncBd.outbox.todos(); } catch (e) { return m; }
+  for (const o of ops) {
+    if (o.rpc !== "registrar_entrada_stock" || o.estado === "rejected" || !o.params?.p_inventario_id) continue;
+    const n = Number(o.params.p_cantidad) || 0;
+    if (n > 0) m.set(o.params.p_inventario_id, (m.get(o.params.p_inventario_id) || 0) + n);
+  }
+  return m;
+}
+const pendienteDe = (pend, r) => (r && r.uid && pend.get(r.uid)) || 0;
+function marcaEntradaPendiente(n) { return n > 0 ? ` <span class="entrada-pend" data-entrada-pendiente title="Entrada guardada sin señal: se sube sola">+${n} pendiente</span>` : ""; }
 async function renderInventario() {
-  const invAll = await DB.getAll("inventario");
+  const [invAll, pend] = await Promise.all([DB.getAll("inventario"), entradasPendientes()]);
   const stockBajo = invAll.filter(r => r.cantidad <= (r.stockMinimo ?? 3));
   const valorTotal = invAll.reduce((s, r) => s + r.cantidad * r.precio, 0);
 
@@ -6758,7 +7371,7 @@ async function renderInventario() {
     <tr class="rep-row" data-id="${r.id}">
       <td style="display:flex; align-items:center; gap:0.5rem; cursor:pointer;">${r.foto ? `<img class="thumb-sm" src="${r.foto}" loading="lazy" decoding="async" alt="">` : ""}${esc(r.nombre)}</td>
       <td style="cursor:pointer;">${esc(r.modelo || "Todos")}</td>
-      <td class="num" style="cursor:pointer;">${r.cantidad}${r.requiereRevision ? ` <span title="Stock negativo por una venta sin conexión: revisar">⚠</span>` : ""}</td>
+      <td class="num" style="cursor:pointer;">${r.cantidad}${r.requiereRevision ? ` <span title="Stock negativo por una venta sin conexión: revisar">⚠</span>` : ""}${marcaEntradaPendiente(pendienteDe(pend, r))}</td>
       <td class="num" style="cursor:pointer;">${money(r.precio)}</td>
       <td class="no-abrir"><label style="display:flex; align-items:center; gap:0.4rem; cursor:pointer; margin:0;"><input type="checkbox" class="chk-publicar" data-id="${r.id}" ${r.publicarEnWeb ? "checked" : ""} style="width:1.05rem; height:1.05rem; margin:0; accent-color:var(--red);"></label></td>
       <td class="no-abrir">${puedeDarEntrada() ? `<div class="acciones-renglon"><button type="button" class="btn small btn-entrada" data-id="${r.id}">＋ Entrada</button></div>` : ""}</td>
@@ -6794,13 +7407,31 @@ async function openRepuestoDetalle(id) {
   repDetalleActualId = id;
   document.getElementById("repDetalleNombre").textContent = r.nombre;
   document.getElementById("repDetalleModelo").textContent = `Modelo compatible: ${r.modelo || "Todos"}`;
-  document.getElementById("repDetalleCantidad").textContent = r.cantidad + (r.requiereRevision ? " ⚠ revisar" : "");
+  const pendDetalle = pendienteDe(await entradasPendientes(), r);
+  document.getElementById("repDetalleCantidad").innerHTML = esc(String(r.cantidad) + (r.requiereRevision ? " ⚠ revisar" : "")) + marcaEntradaPendiente(pendDetalle);
   // SYNC-7B: ajuste manual por ledger (ajustar_stock). Admin directo, cajero con PIN; el mecánico no lo ve.
   document.getElementById("btnAjustarStock").style.display = finanzasNube() && ["admin", "cajero"].includes(currentUser?.rol) ? "" : "none";
   document.getElementById("btnEntradaStock").style.display = puedeDarEntrada() ? "" : "none";
   document.getElementById("repDetallePrecio").textContent = money(r.precio);
   document.getElementById("repDetalleFotoWrap").innerHTML = r.foto ? `<img src="${r.foto}" style="width:100%; max-height:220px; object-fit:cover; border-radius:0.6rem; border:1px solid var(--border);">` : "";
   document.getElementById("modalRepuestoDetalle").classList.add("active");
+  pintarComprasRepuesto(r);
+}
+/* Compras de este repuesto: a quién, cuánto y a qué costo, con la más barata señalada. Solo admin y caja (RLS) y con conexión. */
+async function pintarComprasRepuesto(r) {
+  const el = document.getElementById("repDetalleCompras");
+  el.innerHTML = "";
+  if (!finanzasNube() || !puedeDarEntrada() || !r.uid) return;
+  const titulo = `<b>Compras</b>`;
+  if (!isOnline() || !syncRest) { el.innerHTML = `${titulo}<p class="hint" style="margin:0.2rem 0 0;">El historial de compras se ve con conexión.</p>`; return; }
+  const q = await syncRest.seleccionar("inventario_compras", { select: "proveedor_nombre,cantidad,costo,costo_anterior,nota,occurred_at", filtros: [["inventario_id", "eq", r.uid]], orden: "occurred_at.desc", limite: 30 });
+  if (repDetalleActualId !== r.id) return;   // ya abrió otro repuesto
+  if (!q.ok || !Array.isArray(q.datos)) { el.innerHTML = `${titulo}<p class="hint" style="margin:0.2rem 0 0;">No se pudo traer el historial ahora.</p>`; return; }
+  const costos = q.datos.filter((c) => c.costo !== null).map((c) => Number(c.costo)), menor = costos.length > 1 && Math.min(...costos) < Math.max(...costos) ? Math.min(...costos) : null;
+  el.innerHTML = titulo + (q.datos.length ? q.datos.map((c) => `<div data-compra style="display:flex; justify-content:space-between; gap:0.8rem; padding:0.35rem 0; border-top:1px solid var(--line); font-size:0.88rem;">
+      <span>${esc(c.proveedor_nombre || "Sin proveedor")}<br><small class="meta">${FechaNegocio.fecha(c.occurred_at)} · ${esc(Number(c.cantidad))} unidad${Number(c.cantidad) === 1 ? "" : "es"}${c.nota ? " · " + esc(c.nota) : ""}</small></span>
+      <span style="text-align:right; white-space:nowrap;">${c.costo === null ? "sin costo" : money(Number(c.costo))}${menor !== null && Number(c.costo) === menor && c.costo !== null ? `<br><span class="mant-badge ok" data-mas-barata>Más barata</span>` : ""}</span></div>`).join("")
+    : `<p class="hint" style="margin:0.2rem 0 0;">Todavía no hay compras anotadas. Se guardan al usar «＋ Entrada».</p>`);
 }
 document.getElementById("btnCerrarRepuestoDetalle").addEventListener("click", () => document.getElementById("modalRepuestoDetalle").classList.remove("active"));
 document.getElementById("btnAjustarStock").addEventListener("click", async () => {
@@ -6819,17 +7450,26 @@ document.getElementById("btnAjustarStock").addEventListener("click", async () =>
 });
 /* 3.16 (cambio 8) · entrada de mercancía. Recibir lo que llegó es lo más común del inventario y antes solo se podía con
    «Ajustar stock» (pensado para corregir errores) o cambiando la cantidad en Editar, y los dos pedían un motivo. Aquí no:
-   el motivo lo escribe el sistema. En modo nube viaja por el mismo ajustar_stock con delta (el servidor no tiene todavía una
-   acción propia de entrada, así que el cajero sigue necesitando el PIN); sin nube suma directo y lo anota en la auditoría. */
+   el motivo lo escribe el sistema. En modo nube (3.17) viaja por registrar_entrada_stock: sin PIN para el cajero, en la cola si no
+   hay señal, y el costo lo cambia la misma RPC; sin nube suma directo y lo anota en la auditoría. */
 function puedeDarEntrada() { return ["admin", "cajero"].includes(currentUser?.rol); }
 let entradaRepuestoId = null;
+async function trasEntradaEnviada() {
+  await bajarNube(["inventario"]);
+  if (document.getElementById("view-inventario")?.classList.contains("active")) await renderInventario();
+  if (document.getElementById("view-pos")?.classList.contains("active")) await renderPOS();
+  if (document.getElementById("modalRepuestoDetalle")?.classList.contains("active") && repDetalleActualId != null) await openRepuestoDetalle(repDetalleActualId);
+}
 function cantidadEntrada() { return Number(String(document.getElementById("entradaCantidad").value).replace(",", ".")); }
 async function pintarEntrada() {
   const r = await DB.get("inventario", entradaRepuestoId);
   if (!r) return;
   const n = cantidadEntrada();
+  const pend = pendienteDe(await entradasPendientes(), r);
+  const hay = Number(r.cantidad) + pend;
+  const nota = pend > 0 ? ` (${r.cantidad} + ${pend} pendiente)` : "";
   document.getElementById("entradaResultado").textContent = Number.isFinite(n) && n > 0
-    ? `Hay ${r.cantidad} → quedarán ${Number(r.cantidad) + n}` : `Hay ${r.cantidad}`;
+    ? `Hay ${hay}${nota} → quedarán ${hay + n}` : `Hay ${hay}${nota}`;
 }
 async function abrirEntrada(id, cantidad = 1) {
   const r = await DB.get("inventario", id);
@@ -6838,17 +7478,60 @@ async function abrirEntrada(id, cantidad = 1) {
   document.getElementById("entradaRepuesto").textContent = r.nombre + (r.modelo ? " · " + r.modelo : "");
   document.getElementById("entradaCantidad").value = cantidad;
   document.getElementById("entradaCosto").value = r.costoCompra || "";
+  entradaAntes = { costo: Number(r.costoCompra) || 0, precio: Number(r.precio) || 0 };
+  pintarAvisoCosto();
   document.getElementById("entradaNota").value = "";
+  document.getElementById("entradaTotal").value = "";
+  document.getElementById("entradaProveedor").value = "";
+  document.getElementById("entradaProveedorBox").style.display = finanzasNube() ? "" : "none";
+  cargarProveedores();
   document.getElementById("entradaError").textContent = "";
   await pintarEntrada();
   document.getElementById("modalRepuestoDetalle").classList.remove("active");
   document.getElementById("modalEntrada").classList.add("active");
 }
-document.getElementById("entradaCantidad").addEventListener("input", pintarEntrada);
+/* 3.17.1 (pedidos 15 y 16) · proveedor y aviso de costo. Los nombres ya usados se guardan en este dispositivo para sugerirlos sin señal;
+   el proveedor se escribe por su nombre y la nube lo busca o lo crea (registrar_entrada_stock, sync-17c). */
+const PROVEEDORES_LOCAL = "enti_proveedores";
+function pintarProveedores(nombres) {
+  document.getElementById("entradaProveedores").innerHTML = nombres.map((n) => `<option value="${esc(n)}"></option>`).join("");
+}
+async function cargarProveedores() {
+  let guardados = [];
+  try { guardados = JSON.parse(localStorage.getItem(PROVEEDORES_LOCAL) || "[]"); } catch (e) { /* sin sugerencias */ }
+  pintarProveedores(Array.isArray(guardados) ? guardados : []);
+  if (!finanzasNube() || !isOnline() || !syncRest) return;
+  const r = await syncRest.seleccionar("proveedores", { select: "nombre", orden: "nombre.asc", limite: 500 });
+  if (!r.ok || !Array.isArray(r.datos)) return;
+  const nombres = r.datos.map((p) => p.nombre);
+  pintarProveedores(nombres);
+  try { localStorage.setItem(PROVEEDORES_LOCAL, JSON.stringify(nombres)); } catch (e) { /* sin espacio: solo se pierde la sugerencia */ }
+}
+let entradaAntes = { costo: 0, precio: 0 };
+function pintarAvisoCosto() {
+  const el = document.getElementById("entradaAvisoCosto"), txt = String(document.getElementById("entradaCosto").value).trim();
+  if (!txt || !(Number(txt) >= 0)) { el.textContent = ""; return; }
+  const ahora = Number(txt), c = FinanzasCalc.cambioCosto(entradaAntes.costo, ahora, entradaAntes.precio);
+  const cambio = c.sentido === "subio" ? `⚠ Subió ${money(c.diferencia)} (${c.porcentaje} %): antes ${money(entradaAntes.costo)}, ahora ${money(ahora)}.`
+    : c.sentido === "bajo" ? `✓ Bajó ${money(c.diferencia)} (${c.porcentaje} %): antes ${money(entradaAntes.costo)}, ahora ${money(ahora)}.`
+      : c.sentido === "igual" ? "Mismo costo que la última vez." : "";
+  const gana = !(entradaAntes.precio > 0) ? "" : c.pierde ? ` Lo vendes a ${money(entradaAntes.precio)}: pierdes ${money(-c.ganancia)} en cada uno.` : ` Lo vendes a ${money(entradaAntes.precio)}: ganas ${money(c.ganancia)} en cada uno.`;
+  el.textContent = cambio + gana;
+  el.style.color = c.sentido === "subio" || c.pierde ? "var(--amber)" : c.sentido === "bajo" ? "var(--green)" : "var(--text-muted)";
+  el.dataset.sentido = c.sentido;
+}
+function costoDesdeTotal() {
+  const txt = String(document.getElementById("entradaTotal").value).trim();
+  if (txt) { const u = FinanzasCalc.costoUnitario(Number(txt), cantidadEntrada()); if (u !== null) document.getElementById("entradaCosto").value = u; }
+  pintarAvisoCosto();
+}
+document.getElementById("entradaTotal").addEventListener("input", costoDesdeTotal);
+document.getElementById("entradaCosto").addEventListener("input", () => { document.getElementById("entradaTotal").value = ""; pintarAvisoCosto(); });
+document.getElementById("entradaCantidad").addEventListener("input", () => { pintarEntrada(); costoDesdeTotal(); });
 [["btnEntradaMas", 1], ["btnEntradaMenos", -1]].forEach(([idBtn, paso]) => document.getElementById(idBtn).addEventListener("click", () => {
   const n = cantidadEntrada();
   document.getElementById("entradaCantidad").value = Math.max(1, (Number.isFinite(n) ? Math.round(n) : 0) + paso);
-  pintarEntrada();
+  pintarEntrada(); costoDesdeTotal();
 }));
 document.getElementById("btnCancelarEntrada").addEventListener("click", () => document.getElementById("modalEntrada").classList.remove("active"));
 document.getElementById("btnEntradaStock").addEventListener("click", () => abrirEntrada(repDetalleActualId));
@@ -6864,18 +7547,24 @@ alHacerClicUnaVez(document.getElementById("btnGuardarEntrada"), async () => {
   if (costo !== null && (!Number.isFinite(costo) || costo < 0)) { error.textContent = "El costo no puede ser negativo."; return; }
   const nota = document.getElementById("entradaNota").value.trim();
   const antes = Number(r.cantidad) || 0;
-  const motivo = "Entrada de mercancía" + (nota ? ": " + nota : "");
   if (finanzasNube()) {
-    if (!(await accionAutorizada((d) => syncFin.construir.ajusteStock(d), { inventarioUid: r.uid, delta: n, motivo }, ["inventario"], `Entrada registrada: quedan ${antes + n}`))) return;
+    // 3.17: la nube suma la entrada y, si el costo cambió, también el costo del producto; el cajero ya no necesita el PIN y,
+    // sin señal, queda en la cola y sube sola. Lo que se ve es siempre la existencia de la nube (nunca se suma aquí).
+    let res;
+    try {
+      const op = syncFin.construir.entradaStock({ inventarioUid: r.uid, cantidad: n, costo, nota, proveedor: document.getElementById("entradaProveedor").value, ocurrioEn: new Date().toISOString(), deviceId: await syncBd.deviceId() });
+      res = await ejecutarFinanciera(op, "registrar la entrada");
+    } catch (e) { error.textContent = e.message; return; }
+    if (res.estado === "ok") {
+      await bajarNube(["inventario"]);
+      const nuevo = await DB.get("inventario", r.id);
+      toast(`Entrada registrada: quedan ${nuevo ? nuevo.cantidad : antes + n}`);
+    } else toast("Entrada guardada: se sube cuando vuelva la señal", "off");
   } else {
     await DB.save("inventario", { ...r, cantidad: antes + n });
+    if (costo !== null && costo !== Number(r.costoCompra || 0)) await DB.save("inventario", { ...(await DB.get("inventario", r.id)), costoCompra: costo });
     await registrarAuditoria("entrada_stock", "inventario", r.id, `${r.nombre}: +${n} (${antes} → ${antes + n})${nota ? " · " + nota : ""}`);
     toast(`Entrada registrada: quedan ${antes + n}`);
-  }
-  // el costo es dato del maestro (no del ledger de stock): se guarda aparte, sobre el registro ya bajado de la nube
-  if (costo !== null && costo !== Number(r.costoCompra || 0)) {
-    const fresco = await DB.get("inventario", r.id);
-    if (fresco) await DB.save("inventario", { ...fresco, costoCompra: costo });
   }
   markDirty();
   document.getElementById("modalEntrada").classList.remove("active");
@@ -7050,7 +7739,7 @@ async function refreshPosClienteSelect() {
 }
 
 async function renderPOS() {
-  const [inv, cats] = await Promise.all([DB.getAll("inventario"), DB.getAll("categorias_inv")]);
+  const [inv, cats, pend] = await Promise.all([DB.getAll("inventario"), DB.getAll("categorias_inv"), entradasPendientes()]);
   await refreshPosClienteSelect();
 
   document.getElementById("posCategorias").innerHTML = [{ id: null, nombre: "Todas" }, ...cats].map(c => `
@@ -7071,13 +7760,13 @@ async function renderPOS() {
   });
 
   const grid = document.getElementById("posGrid");
-  grid.innerHTML = productos.length ? productos.map(r => `
-    <button type="button" class="pos-prod" data-id="${r.id}" ${r.cantidad <= 0 ? "disabled" : ""}>
+  grid.innerHTML = productos.length ? productos.map(r => { const p = pendienteDe(pend, r), disp = Number(r.cantidad) + p; return `
+    <button type="button" class="pos-prod" data-id="${r.id}" ${disp <= 0 ? "disabled" : ""}>
       ${r.foto ? `<img src="${r.foto}">` : `<div style="height:70px; display:flex; align-items:center; justify-content:center; background:var(--panel-strong); border-radius:0.4rem; font-size:1.6rem;">🔧</div>`}
       <span class="nom">${esc(r.nombre)}</span>
       <span class="pr">${money(r.precio)}</span>
-      <span class="st">${r.cantidad > 0 ? `${r.cantidad} en stock` : "Sin stock"}</span>
-    </button>`).join("") : `<div class="empty">Ningún repuesto coincide con la búsqueda.</div>`;
+      <span class="st">${p > 0 ? `${r.cantidad} en stock` : disp > 0 ? `${disp} en stock` : "Sin stock"}${marcaEntradaPendiente(p)}</span>
+    </button>`; }).join("") : `<div class="empty">Ningún repuesto coincide con la búsqueda.</div>`;
 
   grid.querySelectorAll(".pos-prod").forEach(btn => {
     btn.addEventListener("click", () => agregarAlCarritoPOS(Number(btn.dataset.id)));
@@ -7088,12 +7777,14 @@ async function renderPOS() {
 
 async function agregarAlCarritoPOS(inventarioId) {
   const r = await DB.get("inventario", inventarioId);
-  if (!r || r.cantidad <= 0) return;
+  // lo disponible = la existencia de la nube + las entradas de este dispositivo que esperan la señal
+  const disponible = r ? Number(r.cantidad) + pendienteDe(await entradasPendientes(), r) : 0;
+  if (!r || disponible <= 0) return;
   const existente = posCarrito.find(it => it.inventarioId === inventarioId);
   const enCarrito = existente ? existente.cantidad : 0;
-  if (enCarrito + 1 > r.cantidad) { toast(`Solo hay ${r.cantidad} en stock de "${r.nombre}"`, "off"); return; }
-  if (existente) existente.cantidad++;
-  else posCarrito.push({ inventarioId, nombre: r.nombre, cantidad: 1, precio: r.precio, stockDisponible: r.cantidad });
+  if (enCarrito + 1 > disponible) { toast(`Solo hay ${disponible} en stock de "${r.nombre}"`, "off"); return; }
+  if (existente) { existente.cantidad++; existente.stockDisponible = disponible; }
+  else posCarrito.push({ inventarioId, nombre: r.nombre, cantidad: 1, precio: r.precio, stockDisponible: disponible });
   renderPosCarrito();
 }
 
@@ -7104,7 +7795,7 @@ function renderPosCarrito() {
   } else {
     el.innerHTML = posCarrito.map((it, i) => `
       <div class="pos-cart-item">
-        <span class="nom">${esc(it.nombre)}</span>
+        <span class="nom">${esc(it.nombre)}${!it.inventarioId && it.mecanico?.id && finanzasNube() ? `<span class="pos-cart-mec" data-carrito-mecanico> · ${esc(it.mecanico.nombre || "Mecánico")}</span>` : ""}</span>
         <div class="pos-qty">
           <button type="button" data-menos="${i}" aria-label="Restar cantidad">−</button>
           <span>${it.cantidad}</span>
@@ -7128,6 +7819,8 @@ function renderPosCarrito() {
     }));
   }
 
+  const aviso = avisoMecanicoCarritoPOS();
+  if (aviso) el.insertAdjacentHTML("beforeend", `<p class="hint" data-carrito-mecanico-aviso style="margin:0.5rem 0 0;">${esc(aviso)}</p>`);
   const total = posCarrito.reduce((s, it) => s + it.cantidad * it.precio, 0);
   document.getElementById("posTotal").textContent = money(total);
   actualizarCambioPOS();
@@ -7149,6 +7842,7 @@ let posClienteLibre = "";
 
 function abrirModalServicioPOS() {
   document.getElementById("servicioPOSNombre").value = "";
+  elegirClaseServicioPOS("mano_obra");
   document.getElementById("servicioPOSCantidad").value = "1";
   document.getElementById("servicioPOSPrecio").value = "";
   document.getElementById("servicioPOSCliente").value = posClienteLibre;
@@ -7159,11 +7853,69 @@ function abrirModalServicioPOS() {
   document.getElementById("servicioPOSTipoCobro").querySelectorAll(".seg-opt")
     .forEach(b => b.classList.toggle("active", b.dataset.tipo === "contado"));
   aplicarTipoCobroServicioPOS();
+  poblarMecanicoServicioPOS();
   document.getElementById("modalServicioPOS").classList.add("active");
   actualizarCambioServicioPOS();
   setTimeout(() => document.getElementById("servicioPOSNombre").focus(), 50);
 }
+/* 3.17.1 (pedido 14): qué se cobra. Solo la mano de obra cuenta como trabajo de un mecánico. */
+let servicioPOSClase = "mano_obra";
+function elegirClaseServicioPOS(clase) {
+  servicioPOSClase = clase;
+  const producto = clase === "repuesto_manual";
+  document.querySelectorAll("#servicioPOSClase [data-clase]").forEach((b) => b.classList.toggle("active", b.dataset.clase === clase));
+  document.getElementById("servicioPOSNombreLabel").textContent = producto ? "Nombre del producto" : "Nombre del servicio";
+  document.getElementById("servicioPOSNombre").placeholder = producto ? "Ej. Espejo, casco…" : "Ej. Cambio de aceite, revisión general…";
+  document.getElementById("servicioPOSMecanicoBox").style.display = !producto && mecanicoCobroDisponible() ? "" : "none";
+}
+document.querySelectorAll("#servicioPOSClase [data-clase]").forEach((b) => b.addEventListener("click", () => elegirClaseServicioPOS(b.dataset.clase)));
 function cerrarModalServicioPOS() { document.getElementById("modalServicioPOS").classList.remove("active"); }
+
+/* 3.17.0 (Parte B) · «Mecánico» en «Cobrar servicio» (solo nube): quien hizo el trabajo; con «Cobrar ahora» la venta va a su nombre y
+   cuenta en «Trabajos rápidos por mecánico». «Sin mecánico» (por defecto) manda null: la nube la deja a nombre de quien cobra. */
+async function mecanicosParaCobro() {
+  // el admin lee `perfiles`; el cajero no puede (RLS): para él, los mecánicos que ya conoce este dispositivo (órdenes y trabajos rápidos)
+  const activos = (await mecanicosParaMensajes()).filter((p) => p.activo && p.id);
+  if (activos.length) return activos.map((p) => ({ id: p.id, nombre: p.nombre || "Mecánico" }));
+  const vistos = new Map();
+  for (const o of await DB.getAll("ordenes")) if (o.mecanicoId && !vistos.has(o.mecanicoId)) vistos.set(o.mecanicoId, o.mecanico || "Mecánico");
+  for (const t of await trabajosRapidosLocales()) if (t.mecanicoUid && !vistos.has(t.mecanicoUid)) vistos.set(t.mecanicoUid, t.mecanicoNombre || "Mecánico");
+  return [...vistos].map(([id, nombre]) => ({ id, nombre })).sort((a, b) => a.nombre.localeCompare(b.nombre));
+}
+function mecanicoCobroDisponible() { return finanzasNube() && (esAdmin() || esCajero()); }
+async function poblarMecanicoServicioPOS() {
+  const box = document.getElementById("servicioPOSMecanicoBox"), sel = document.getElementById("servicioPOSMecanico");
+  sel.innerHTML = `<option value="">Sin mecánico</option>`;
+  sel.value = "";
+  box.style.display = servicioPOSClase === "mano_obra" && mecanicoCobroDisponible() ? "" : "none";
+  document.getElementById("servicioPOSMecanicoCreditoHint").style.display = mecanicoCobroDisponible() ? "" : "none";
+  if (box.style.display === "none") return;
+  let lista = [];
+  try { lista = await mecanicosParaCobro(); } catch (e) { /* sin lista: queda «Sin mecánico» */ }
+  if (sel.value) return;   // ya eligió mientras cargaba (no se le cambia)
+  sel.innerHTML = `<option value="">Sin mecánico</option>` + lista.map((p) => `<option value="${esc(p.id)}">${esc(p.nombre)}</option>`).join("");
+  sel.value = "";
+}
+function mecanicoElegidoServicioPOS() {
+  const sel = document.getElementById("servicioPOSMecanico");
+  // al crédito no se registra el mecánico (registrar_credito no lo recibe): el selector ni se ve
+  if (!finanzasNube() || servicioPOSTipo === "credito" || servicioPOSClase !== "mano_obra" || !sel.value) return null;
+  return { id: sel.value, nombre: sel.options[sel.selectedIndex]?.textContent || "" };
+}
+/* El carrito puede mezclar renglones: la venta lleva mecánico solo si todos sus servicios tienen el mismo (SyncFinanzas.mecanicoDeVenta). */
+function mecanicoDelCarritoPOS() {
+  if (!finanzasNube() || !window.SyncFinanzas) return { mecanico: null, mezcla: false };
+  return SyncFinanzas.mecanicoDeVenta(posCarrito);
+}
+function avisoMecanicoCarritoPOS() {
+  if (!finanzasNube()) return "";
+  const conMecanico = posCarrito.some((it) => !it.inventarioId && it.mecanico?.id);
+  if (!conMecanico) return "";
+  if (posTipoCobro === "credito") return "En crédito no se registra el mecánico.";
+  const { mecanico, mezcla } = mecanicoDelCarritoPOS();
+  if (mecanico) return `Esta venta cuenta para ${mecanico.nombre || "el mecánico"} en «Trabajos rápidos por mecánico».`;
+  return mezcla ? "Los servicios tienen mecánicos distintos: la venta queda sin mecánico. Cóbralos por separado para que cuenten a cada uno." : "";
+}
 
 document.getElementById("btnAgregarServicioPOS").addEventListener("click", abrirModalServicioPOS);
 document.getElementById("btnCancelarServicioPOS").addEventListener("click", cerrarModalServicioPOS);
@@ -7232,21 +7984,23 @@ function validarServicioPOS() {
   const nombre = document.getElementById("servicioPOSNombre").value.trim();
   const cantidad = Number(document.getElementById("servicioPOSCantidad").value) || 1;
   const precio = Number(document.getElementById("servicioPOSPrecio").value);
-  if (!nombre) { toast("Escribe el nombre del servicio", "off"); return null; }
+  if (!nombre) { toast(servicioPOSClase === "repuesto_manual" ? "Escribe el nombre del producto" : "Escribe el nombre del servicio", "off"); return null; }
   if (cantidad <= 0) { toast("La cantidad debe ser mayor a 0", "off"); return null; }
   if (!(precio >= 0)) { toast("El precio no puede ser negativo", "off"); return null; }
-  return { nombre, cantidad, precio };
+  return { nombre, cantidad, precio, tipo: servicioPOSClase };
 }
 
 alHacerClicUnaVez(document.getElementById("btnGuardarServicioPOS"), async () => {
   const item = validarServicioPOS();
   if (!item) return;
-  // inventarioId: null → registrarVentaRapida lo trata como ítem manual sin tocar stock
-  posCarrito.push({ inventarioId: null, ...item });
+  // inventarioId: null → registrarVentaRapida lo trata como ítem manual sin tocar stock; el mecánico elegido viaja con el renglón
+  const mecanico = mecanicoElegidoServicioPOS();
+  posCarrito.push({ inventarioId: null, ...item, ...(mecanico ? { mecanico } : {}) });
   tomarClienteDelModalServicio();
   cerrarModalServicioPOS();
   renderPosCarrito();
   toast(`"${item.nombre}" agregado al carrito`);
+  if (mecanicoDelCarritoPOS().mezcla) toast("Ojo: los servicios del carrito tienen mecánicos distintos, la venta queda sin mecánico", "off");
 });
 
 alHacerClicUnaVez(document.getElementById("btnCobrarServicioPOS"), async () => {
@@ -7273,9 +8027,11 @@ alHacerClicUnaVez(document.getElementById("btnCobrarServicioPOS"), async () => {
   const efectivoRecibido = Number(document.getElementById("servicioPOSEfectivoRecibido").value) || 0;
   const totalConServicio = posCarrito.reduce((s, it) => s + it.cantidad * it.precio, 0) + item.cantidad * item.precio;
   if (metodoPago === "efectivo" && efectivoRecibido < totalConServicio) { toast("El efectivo recibido es menor que el total", "off"); return; }
-  posCarrito.push({ inventarioId: null, ...item });
+  const mecanico = mecanicoElegidoServicioPOS();
+  posCarrito.push({ inventarioId: null, ...item, ...(mecanico ? { mecanico } : {}) });
   tomarClienteDelModalServicio();
-  const ok = await cobrarVentaPOS(metodoPago, efectivoRecibido);
+  // la misma regla que el botón «Cobrar» del carrito: si otro servicio del carrito es de otro mecánico, la venta va sin mecánico
+  const ok = await cobrarVentaPOS(metodoPago, efectivoRecibido, mecanicoDelCarritoPOS().mecanico);
   if (ok) cerrarModalServicioPOS();
 });
 
@@ -7306,6 +8062,7 @@ document.getElementById("posTipoCobro").querySelectorAll(".seg-opt").forEach(btn
     posTipoCobro = btn.dataset.tipo;
     document.getElementById("posTipoCobro").querySelectorAll(".seg-opt").forEach(b => b.classList.toggle("active", b === btn));
     aplicarTipoCobroPOS();
+    renderPosCarrito();   // el aviso del mecánico cambia entre contado y crédito
   });
 });
 document.getElementById("posAbonoInicial").addEventListener("input", actualizarCajaCreditoPOS);
@@ -7360,7 +8117,7 @@ async function cobrarCreditoPOS() {
   try {
     const { id, credito } = await cobrarAlCredito({
       ...cli,
-      items: posCarrito.map(it => ({ inventarioId: it.inventarioId, nombre: it.nombre, cantidad: it.cantidad, precio: it.precio })),
+      items: posCarrito.map(it => ({ inventarioId: it.inventarioId, nombre: it.nombre, cantidad: it.cantidad, precio: it.precio, ...(it.tipo ? { tipo: it.tipo } : {}) })),
       abono, abonoMetodo: document.getElementById("posAbonoMetodo").value,
       nota: "Venta al crédito desde el TPV", origen: "pos",
     });
@@ -7384,7 +8141,7 @@ async function cobrarCreditoPOS() {
 }
 let ultimoCreditoPOS = null;
 
-async function cobrarVentaPOS(metodoPago, efectivoRecibido) {
+async function cobrarVentaPOS(metodoPago, efectivoRecibido, mecanico) {
   if (!posCarrito.length) { toast("El carrito está vacío", "off"); return false; }
   const total = posCarrito.reduce((s, it) => s + it.cantidad * it.precio, 0);
   if (metodoPago === "efectivo" && efectivoRecibido < total) { toast("El efectivo recibido es menor que el total", "off"); return false; }
@@ -7400,8 +8157,8 @@ async function cobrarVentaPOS(metodoPago, efectivoRecibido) {
 
   try {
     const { id, venta, faltantes, estado, stockNegativo } = await registrarVentaRapida({
-      items: posCarrito.map(it => ({ inventarioId: it.inventarioId, nombre: it.nombre, cantidad: it.cantidad, precio: it.precio })),
-      clienteId, clienteNombre, metodoPago, efectivoRecibido,
+      items: posCarrito.map(it => ({ inventarioId: it.inventarioId, nombre: it.nombre, cantidad: it.cantidad, precio: it.precio, ...(it.tipo ? { tipo: it.tipo } : {}) })),
+      clienteId, clienteNombre, metodoPago, efectivoRecibido, mecanico: mecanico || null,
     });
     if (estado === "pendiente") toast("Venta guardada sin conexión: se enviará sola al volver la red", "off");
     if (stockNegativo?.length) toast("Ojo: la venta dejó stock negativo — el administrador debe revisarlo", "off");
@@ -7431,7 +8188,7 @@ alHacerClicUnaVez(document.getElementById("btnCobrar"), async () => {
   if (posTipoCobro === "credito") { await cobrarCreditoPOS(); return; }
   const metodoPago = document.getElementById("posMetodo").value;
   const efectivoRecibido = Number(document.getElementById("posEfectivoRecibido").value) || 0;
-  await cobrarVentaPOS(metodoPago, efectivoRecibido);
+  await cobrarVentaPOS(metodoPago, efectivoRecibido, mecanicoDelCarritoPOS().mecanico);
 });
 
 let ultimoTicket = null; // { id, venta } — para el botón "Reimprimir último ticket"
@@ -7557,13 +8314,18 @@ async function calcularProduccion(desde, hasta, datos) {
   const porMecanico = {};
   const asegurar = (o) => {
     const { id, nombre, clave } = identidadMecanico(o);
-    if (!porMecanico[clave]) porMecanico[clave] = { mecanicoId: id, nombre: nombre || "(sin asignar)", pendientes: 0, completados: 0, producido: 0 };
+    if (!porMecanico[clave]) porMecanico[clave] = { mecanicoId: id, nombre: nombre || "(sin asignar)", pendientes: 0, completados: 0, producido: 0, manoObra: 0, repuestos: 0, sinClasificar: 0, ordenes: [] };
     // si una orden del mismo uuid trae un nombre más reciente, se prefiere ese:
     // la etiqueta que se enseña es siempre humana, nunca el uuid
     else if (id && nombre) porMecanico[clave].nombre = nombre;
     return porMecanico[clave];
   };
-  ordenesTaller.forEach(o => { const e = asegurar(o); e.completados++; e.producido += totalItems(o); });
+  // 3.17.1 (pedido 14): lo producido, separado en mano de obra y repuestos; lo viejo sin tipo se dice, no se adivina
+  ordenesTaller.forEach(o => {
+    const e = asegurar(o), d = FinanzasCalc.desglose(o.items);
+    e.completados++; e.producido += totalItems(o); e.manoObra += d.manoObra; e.repuestos += d.repuestos; e.sinClasificar += d.sinClasificar;
+    e.ordenes.push({ o, d });
+  });
   // "pendientes" es una foto del estado ACTUAL, no depende del rango de fechas
   ordenes.filter(o => origenTrabajoDe(o) === "taller" && !o.finalizada).forEach(o => { asegurar(o).pendientes++; });
 
@@ -7575,6 +8337,34 @@ async function calcularProduccion(desde, hasta, datos) {
   };
 }
 
+/* «¿Qué hizo exactamente?»: cada orden cobrada en el rango con su mano de obra y sus repuestos, y aparte los trabajos sin orden. */
+async function abrirTrabajoMecanico(m, desde, hasta) {
+  const [motos, clientes, ventas] = await Promise.all([DB.getAll("motos"), DB.getAll("clientes"), DB.getAll("ventas_rapidas")]);
+  const motoPorId = indicePor(motos), clientePorId = indicePor(clientes);
+  const dia = (d) => FechaNegocio.dia(d, { day: "2-digit", month: "short" });
+  document.getElementById("mecTrabajoNombre").textContent = m.nombre;
+  document.getElementById("mecTrabajoRango").textContent = desde === hasta ? dia(desde) : `${dia(desde)} – ${dia(hasta)}`;
+  const renglon = (it) => `<li>${esc(it.nombre)}${Number(it.cantidad) !== 1 ? " × " + esc(it.cantidad) : ""} · ${money(it.cantidad * it.precio)}</li>`;
+  const bloque = (titulo, items) => items.length ? `<div class="meta" style="margin-top:0.4rem;">${titulo}</div><ul style="margin:0; padding-left:1.1rem;">${items.map(renglon).join("")}</ul>` : "";
+  const ordenes = m.ordenes.slice().sort((a, b) => (b.o.finalizadoEn || 0) - (a.o.finalizadoEn || 0)).map(({ o, d }) => {
+    const moto = motoPorId.get(o.motoId), de = (t) => (o.items || []).filter((it) => t.includes(tipoRenglon(it)));
+    return `<div class="card" style="margin-bottom:0.6rem;" data-mec-orden="${o.id}">
+      <div style="display:flex; justify-content:space-between; gap:0.6rem;"><b>Orden #${o.id} · ${esc(moto ? `${moto.marca || ""} ${moto.modelo || ""}`.trim() : "Moto")}</b><b style="white-space:nowrap;">${money(d.total)}</b></div>
+      <div class="meta">${esc(clientePorId.get(o.clienteId)?.nombre || "")} · ${FechaNegocio.fecha(o.finalizadoEn)}</div>
+      ${bloque(`Mano de obra · ${money(d.manoObra)}`, de(["mano_obra"]))}${bloque(`Repuestos · ${money(d.repuestos)}`, de(["repuesto_inventario", "repuesto_manual"]))}${bloque(`Sin clasificar · ${money(d.sinClasificar)}`, de([null]))}
+    </div>`;
+  }).join("");
+  const sueltos = m.mecanicoId ? ventas.filter((v) => !v.anulada && v.mecanicoId === m.mecanicoId && FechaNegocio.enRango(v.fechaISO, desde, hasta))
+    .flatMap((v) => (v.items || []).filter((it) => !it.inventarioId && it.tipo !== "repuesto_manual").map((it) => ({ ...it, cuando: v.fechaISO }))) : [];
+  const totalSueltos = sueltos.reduce((s, it) => s + it.cantidad * it.precio, 0);
+  document.getElementById("mecTrabajoLista").innerHTML = `
+    <p style="margin:0 0 0.7rem;">Mano de obra <b>${money(m.manoObra)}</b> · Repuestos <b>${money(m.repuestos)}</b>${m.sinClasificar ? ` · Sin clasificar <b>${money(m.sinClasificar)}</b>` : ""}</p>
+    ${ordenes || `<p class="hint">Sin órdenes cobradas en estas fechas.</p>`}
+    ${sueltos.length ? `<div class="card" data-mec-sueltos><b>Trabajos sin orden · ${money(totalSueltos)}</b><div class="meta">Cobrados en venta rápida; no están sumados arriba.</div>${bloque("", sueltos)}</div>` : ""}`;
+  document.getElementById("modalMecanicoTrabajo").classList.add("active");
+}
+document.getElementById("btnCerrarMecTrabajo").addEventListener("click", () => document.getElementById("modalMecanicoTrabajo").classList.remove("active"));
+
 async function renderRendimiento(desde, hasta, datos) {
   const r = await calcularProduccion(desde, hasta, datos);
   document.getElementById("rendimientoResumen").innerHTML = `
@@ -7584,14 +8374,18 @@ async function renderRendimiento(desde, hasta, datos) {
   `;
   const body = document.getElementById("rendimientoBody");
   document.getElementById("rendimientoEmpty").style.display = r.porMecanico.length ? "none" : "block";
-  body.innerHTML = r.porMecanico.map(m => `
-    <tr>
-      <td>${esc(m.nombre)}</td>
+  body.innerHTML = r.porMecanico.map((m, i) => `
+    <tr data-mec-trabajo="${i}" style="cursor:pointer;">
+      <td><button type="button" class="btn ghost small" aria-label="Ver qué hizo ${esc(m.nombre)}">${esc(m.nombre)} ›</button></td>
       <td class="num">${m.pendientes}</td>
       <td class="num">${m.completados}</td>
+      <td class="num"><b>${money(m.manoObra)}</b></td>
+      <td class="num">${money(m.repuestos)}</td>
+      <td class="num">${m.sinClasificar ? money(m.sinClasificar) : "—"}</td>
       <td class="num">${money(m.producido)}</td>
       <td class="num">${money(m.promedio)}</td>
     </tr>`).join("");
+  body.querySelectorAll("[data-mec-trabajo]").forEach((tr) => tr.addEventListener("click", () => abrirTrabajoMecanico(r.porMecanico[Number(tr.dataset.mecTrabajo)], desde, hasta)));
 }
 
 document.querySelectorAll("#finPeriodoRapido [data-periodo]").forEach(btn => {
@@ -7659,13 +8453,14 @@ async function renderFinanzas() {
     <button type="button" class="widget-card ${loc.porCobrar > 0 ? "tint-amber" : ""}" id="cardCuentasPorCobrar" data-fin="por-cobrar" style="text-align:left; font-family:inherit; cursor:pointer;">
       <span class="eyebrow">Por cobrar</span><span class="big">${money(loc.porCobrar)}</span><span class="sub">Saldo vivo de ${creditosPendientes.length} crédito${creditosPendientes.length === 1 ? "" : "s"} · no es dinero cobrado</span>
     </button>
-    <div class="widget-card ${loc.entregadoSinCobrar > 0 ? "tint-amber" : ""}" data-fin="entregado-sin-cobrar"><span class="eyebrow">Entregado sin cobrar</span><span class="big">${money(loc.entregadoSinCobrar)}</span><span class="sub">${loc.ordenesEntregadasSinCobrar} orden${loc.ordenesEntregadasSinCobrar === 1 ? "" : "es"} entregada${loc.ordenesEntregadasSinCobrar === 1 ? "" : "s"} sin cobro ni crédito</span></div>
+    <button type="button" class="widget-card ${loc.entregadoSinCobrar > 0 ? "tint-amber" : ""}" data-fin="entregado-sin-cobrar" id="cardFinSinCobrar" style="text-align:left; font-family:inherit; cursor:pointer;"><span class="eyebrow">Entregado sin cobrar</span><span class="big">${money(loc.entregadoSinCobrar)}</span><span class="sub">${loc.ordenesEntregadasSinCobrar} orden${loc.ordenesEntregadasSinCobrar === 1 ? "" : "es"} entregada${loc.ordenesEntregadasSinCobrar === 1 ? "" : "s"} sin cobro ni crédito · toca para verlas</span></button>
     ${srv.ok ? `
     <div class="widget-card" data-fin="facturado"><span class="eyebrow" style="color:var(--text-faint);">Facturado en el rango</span><span class="big">${money(srv.datos.facturado)}</span><span class="sub">TPV + órdenes cerradas + créditos, sin anuladas ni devoluciones</span></div>
     <div class="widget-card tint-red" data-fin="costo-repuestos"><span class="eyebrow">Costo de repuestos</span><span class="big">${money(srv.datos.costo_repuestos)}</span><span class="sub">Costo HISTÓRICO sellado en cada renglón (no el costo actual del inventario)</span></div>
     <div class="widget-card ${srv.datos.utilidad_bruta >= 0 ? "tint-green" : "tint-red"}" data-fin="utilidad-bruta"><span class="eyebrow">Utilidad bruta</span><span class="big">${money(srv.datos.utilidad_bruta)}</span><span class="sub">Facturado − costo de repuestos${srv.datos.margen_bruto_pct != null ? ` · margen ${Number(srv.datos.margen_bruto_pct).toFixed(1)}%` : ""} · la mano de obra no tiene costo registrado${srv.datos.renglones_sin_costo ? ` · ${srv.datos.renglones_sin_costo} renglón${srv.datos.renglones_sin_costo === 1 ? "" : "es"} sin costo conocido` : ""}</span></div>`
     : `${tarjetaServidor("Facturado en el rango")}${tarjetaServidor("Costo de repuestos")}${tarjetaServidor("Utilidad bruta")}`}
   `;
+  document.getElementById("cardFinSinCobrar").addEventListener("click", verOrdenesSinCobrar);
   ["cardCuentasPorCobrar"].forEach(id => {
     document.getElementById(id).addEventListener("click", () => {
       showView("creditos");
@@ -7703,6 +8498,7 @@ async function renderFinanzas() {
 
   await renderFinanzasCharts(datos);
   await renderRendimiento(desde, hasta, datos);
+  await renderTrabajosFinanzas();
 }
 
 function conectarEliminarMovimiento(cont) {
@@ -7832,6 +8628,122 @@ function conectarAccionesCajaNube(body, ventasPorId) {
   }));
 }
 
+/* ================= 3.17.0 · FINANZAS · TRABAJOS RÁPIDOS DE LOS MECÁNICOS =================
+   «Por confirmar»: lo que un mecánico anotó y dice que le pagaron. «✅ Recibí el dinero» = confirmar_trabajo_rapido (crea la venta y su
+   ingreso de caja UNA vez, con la fecha de HOY: el dinero entra cuando el dueño lo recibe); «✖ No lo recibí» = rechazar_trabajo_rapido con
+   motivo (la caja no se toca). Ambas sin PIN y por la cola. Solo nube y solo admin/cajero; el mecánico no ve nada de esto.
+   «Trabajos rápidos por mecánico»: trabajos_rapidos_resumen, SOLO en línea. Cuenta por día de COBRO y resta devoluciones el día de la
+   venta, así que no se presenta como cuadre diario contra la caja. */
+const RPC_DECIDIR_TRABAJO = ["confirmar_trabajo_rapido", "rechazar_trabajo_rapido"];
+function puedeDecidirTrabajos() { return finanzasNube() && !!syncBd && (esAdmin() || esCajero()); }
+function lempirasCorto(n) { const v = Number(n) || 0; return "L " + (Number.isInteger(v) ? String(v) : v.toFixed(2)); }
+/* Las decisiones tomadas en línea las pone al día decidirTrabajoRapido; las que salieron de la cola después, este manejador (rpc-ok). */
+const decisionesEnPantalla = new Set();
+async function trasDecisionEnviada(opId) {
+  if (decisionesEnPantalla.has(opId)) return;
+  await bajarNube(["trabajos_rapidos", "ventas_rapidas", "caja_movimientos"]);
+  if (document.getElementById("view-finanzas")?.classList.contains("active")) renderFinanzas(); else renderPorConfirmar();
+}
+let trabajosFinanzasPullEn = 0;
+let periodoTrabajos = "hoy";
+async function renderTrabajosFinanzas(sinPull) {
+  const box = document.getElementById("finTrabajosBox"), boxRes = document.getElementById("finTrabajosResumenBox");
+  if (!box || !boxRes) return;
+  if (!puedeDecidirTrabajos()) { box.style.display = "none"; boxRes.style.display = "none"; return; }
+  // sin aviso en vivo para esta tabla: al abrir Finanzas se pregunta a la nube (como mucho cada 15 s) y se repinta si algo bajó
+  if (!sinPull && isOnline() && Date.now() - trabajosFinanzasPullEn > 15000) {
+    trabajosFinanzasPullEn = Date.now();
+    syncMotor.pull("trabajos_rapidos").then((r) => { if (r && r.ok) renderPorConfirmar(); }).catch(() => {});
+  }
+  boxRes.style.display = "";
+  await Promise.all([renderPorConfirmar(), renderResumenTrabajos()]);
+}
+async function renderPorConfirmar() {
+  const box = document.getElementById("finTrabajosBox"), cont = document.getElementById("finTrabajosPorConfirmar");
+  if (!puedeDecidirTrabajos()) { box.style.display = "none"; return; }
+  const [todos, ops] = await Promise.all([trabajosRapidosLocales(), syncBd.outbox.todos().catch(() => [])]);
+  // solo lo que sigue por confirmar (los viejos ya decididos se quedan en la caché, pero no se listan)
+  const lista = todos.filter((t) => t.estado === "por_confirmar" && t.uid).sort((a, b) => (a.ocurrioEn || 0) - (b.ocurrioEn || 0));
+  box.style.display = lista.length ? "" : "none";
+  cont.innerHTML = lista.map((t) => {
+    const op = ops.filter((o) => RPC_DECIDIR_TRABAJO.includes(o.rpc) && o.uid === t.uid).pop();
+    const enviando = op && op.estado !== "rejected";
+    const error = op && op.estado === "rejected" ? `<div class="meta" style="color:var(--danger, #c0392b);">No se registró: ${esc(op.error?.mensaje || "rechazado")}</div>` : "";
+    const meta = [t.placa ? "placa " + esc(t.placa) : "", t.ocurrioEn ? esc(FechaNegocio.fechaHora(t.ocurrioEn)) : ""].filter(Boolean).join(" · ");
+    return `<div class="card" style="margin-bottom:0.6rem;" data-trabajo-confirmar="${esc(t.uid)}">
+      ${esRutaFoto(t.fotoPath) ? `<div class="photos" style="float:right; margin:0 0 0.4rem 0.6rem;"><img data-foto-ruta="${esc(t.fotoPath)}" alt="Foto del trabajo" data-ver-foto></div>` : ""}
+      <div data-trabajo-texto><b>${esc(t.mecanicoNombre || "Mecánico")}</b> · ${esc(t.descripcion)} · ${esc(lempirasCorto(t.precio))} · ${t.metodoPago === "transferencia" ? "Transferencia" : "Efectivo"}</div>
+      ${meta ? `<div class="meta">${meta}</div>` : ""}${error}
+      <div style="display:flex; gap:0.5rem; flex-wrap:wrap; margin-top:0.5rem;">${enviando
+        ? `<span class="mant-badge soon" data-trabajo-enviando>${op.rpc === "confirmar_trabajo_rapido" ? "Recibido" : "No recibido"} · pendiente de envío</span>`
+        : `<button type="button" class="btn small" data-recibi="${esc(t.uid)}">✅ Recibí el dinero</button>
+           <button type="button" class="btn ghost small danger" data-no-recibi="${esc(t.uid)}">✖ No lo recibí</button>`}</div>
+    </div>`;
+  }).join("");
+  cont.querySelectorAll("img[data-foto-ruta]").forEach((img) => urlDeFoto(img.dataset.fotoRuta).then((u) => { if (u) img.src = u; else img.closest(".photos").remove(); }));
+  cont.querySelectorAll("[data-recibi]").forEach((b) => alHacerClicUnaVez(b, () => decidirTrabajoRapido(b.dataset.recibi, true)));
+  cont.querySelectorAll("[data-no-recibi]").forEach((b) => alHacerClicUnaVez(b, () => decidirTrabajoRapido(b.dataset.noRecibi, false)));
+}
+async function decidirTrabajoRapido(uid, confirmar) {
+  if (!puedeDecidirTrabajos()) { bloquear("Solo el administrador o el cajero confirman trabajos rápidos"); return; }
+  const t = (await trabajosRapidosLocales()).find((x) => x.uid === uid);
+  if (!t || t.estado !== "por_confirmar") { toast("Ese trabajo ya se decidió", "off"); renderPorConfirmar(); return; }
+  let motivo = null;
+  if (!confirmar) { motivo = await pedirMotivo(`No recibí el dinero · ${t.descripcion}`); if (!motivo) return; }
+  // un intento anterior que la nube rechazó ya se mostró en la tarjeta: se retira antes de intentar otra vez
+  for (const o of await syncBd.outbox.todos()) if (RPC_DECIDIR_TRABAJO.includes(o.rpc) && o.uid === uid && o.estado === "rejected") await syncFin.descartarRechazo(o.seq);
+  const deviceId = await syncBd.deviceId();
+  let r;
+  try {
+    const op = confirmar ? syncFin.construir.confirmarTrabajoRapido({ trabajoUid: uid, deviceId }) : syncFin.construir.rechazarTrabajoRapido({ trabajoUid: uid, motivo, deviceId });
+    op.meta.op_id = SyncDB.uuid();
+    decisionesEnPantalla.add(op.meta.op_id);
+    r = await ejecutarFinanciera(op, confirmar ? "confirmar el trabajo" : "rechazar el trabajo");
+    // en línea ya se resolvió aquí; si quedó pendiente, el envío posterior lo pone al día el manejador de rpc-ok
+    if (r.estado !== "ok") decisionesEnPantalla.delete(op.meta.op_id);
+  } catch (e) {
+    toast((confirmar ? "No se confirmó: " : "No se rechazó: ") + e.message, "off");
+    await bajarNube(["trabajos_rapidos"]);
+    renderPorConfirmar();
+    return;
+  }
+  if (r.estado === "ok") {
+    await bajarNube(confirmar ? ["trabajos_rapidos", "ventas_rapidas", "caja_movimientos"] : ["trabajos_rapidos"]);
+    toast(confirmar ? `Recibido: ${lempirasCorto(t.precio)} entró a la caja` : "Anotado como no recibido: la caja no cambia");
+  } else toast("Sin conexión: la decisión queda guardada y se envía sola al volver la red", "off");
+  programarChipNube();
+  if (document.getElementById("view-finanzas")?.classList.contains("active")) renderFinanzas(); else renderPorConfirmar();
+  renderDashboard();
+}
+let resumenTrabajosTurno = 0;
+async function renderResumenTrabajos() {
+  const cont = document.getElementById("finTrabajosResumen");
+  document.querySelectorAll("#finTrabajosPeriodo [data-periodo-trabajos]").forEach((b) => b.classList.toggle("active", b.dataset.periodoTrabajos === periodoTrabajos));
+  const turno = ++resumenTrabajosTurno;
+  const aviso = (txt) => { cont.innerHTML = `<div class="card"><p style="color:var(--text-muted); margin:0;" data-resumen-aviso>${esc(txt)}</p></div>`; };
+  if (!isOnline() || !syncRest) { aviso("El resumen se ve con conexión"); return; }
+  const hoy = FechaNegocio.hoy();
+  const desde = periodoTrabajos === "semana" ? FechaNegocio.sumarDias(hoy, -6) : periodoTrabajos === "mes" ? FechaNegocio.inicioMes() : hoy;
+  let r;
+  try { r = await syncRest.rpc("trabajos_rapidos_resumen", { p_desde: desde, p_hasta: hoy }, { timeout: 15000 }); }
+  catch (e) { r = { ok: false, clase: "red" }; }
+  if (turno !== resumenTrabajosTurno) return;   // otro período se pidió mientras tanto
+  if (!r.ok || !Array.isArray(r.datos)) { aviso(r.clase === "red" ? "El resumen se ve con conexión" : "No se pudo traer el resumen ahora: " + (r.mensaje || "error de la nube")); return; }
+  const filas = r.datos.slice().sort((a, b) => String(a.mecanico || "").localeCompare(String(b.mecanico || "")));
+  if (!filas.length) { aviso("Ningún mecánico tiene trabajos en este período."); return; }
+  cont.innerHTML = filas.map((f) => {
+    const n = Number(f.trabajos) || 0, pend = Number(f.por_confirmar) || 0;
+    return `<div class="card" style="margin-bottom:0.6rem; display:flex; justify-content:space-between; gap:0.6rem; align-items:baseline; flex-wrap:wrap;" data-resumen-mecanico="${esc(f.mecanico_id || "")}">
+      <span data-resumen-linea><b>${esc(f.mecanico || "Mecánico")}</b> · ${n} trabajo${n === 1 ? "" : "s"} · ${esc(lempirasCorto(f.total))}</span>
+      ${pend ? `<span class="mant-badge soon" data-resumen-pendiente>${pend} por confirmar · ${esc(lempirasCorto(f.por_confirmar_total))}</span>` : ""}
+    </div>`;
+  }).join("");
+}
+document.querySelectorAll("#finTrabajosPeriodo [data-periodo-trabajos]").forEach((b) => b.addEventListener("click", () => {
+  periodoTrabajos = b.dataset.periodoTrabajos;
+  renderResumenTrabajos();
+}));
+
 document.getElementById("btnFiltrarFinanzas").addEventListener("click", renderFinanzas);
 alHacerClicUnaVez(document.getElementById("btnGuardarMovimiento"), async () => {
   const monto = Number(document.getElementById("moviMonto").value) || 0;
@@ -7867,35 +8779,78 @@ alHacerClicUnaVez(document.getElementById("btnGuardarMovimiento"), async () => {
   renderDashboard();
 });
 
-document.getElementById("btnImprimirCierre").addEventListener("click", async () => {
-  const ventana = abrirVentanaImpresion(); // sincrónico, antes del await de abajo
-  // 3.15: la caja del DÍA EMPRESARIAL de Honduras (antes UTC: desde las 18:00 el cierre imprimía el día siguiente, vacío)
-  const hoyStr = FechaNegocio.hoy();
-  const movsHoy = (await DB.getAll("caja_movimientos")).filter(m => FechaNegocio.diaDe(m.fechaISO) === hoyStr).sort((a, b) => a.fechaISO.localeCompare(b.fechaISO));
-
-  if (!movsHoy.length) { ventana?.close(); toast("No hay movimientos registrados hoy todavía", "off"); return; }
-
-  document.getElementById("cierreFecha").textContent = FechaNegocio.dia(hoyStr, { day: "2-digit", month: "long", year: "numeric" });
-  document.getElementById("cierreItems").innerHTML = movsHoy.map(m => `
+/* 3.17.1 (pedido 13) · CIERRE DE CAJA DE CUALQUIER DÍA. Antes solo se podía imprimir el de hoy. No se guarda aparte: sale siempre de los
+   movimientos de ese DÍA EMPRESARIAL de Honduras (FinanzasCalc.cierre), así que el de ayer o el de hace un mes están siempre. */
+let cierreActual = null;
+const METODO_CIERRE = [["efectivo", "Efectivo"], ["transferencia", "Transferencia"], ["tarjeta", "Tarjeta"]];
+const diaCierreTexto = (dia) => FechaNegocio.dia(dia, { day: "2-digit", month: "long", year: "numeric" });
+let cierreTurno = 0;
+async function pintarCierre(dia) {
+  const turno = ++cierreTurno;
+  // mientras se calcula no hay cierre que imprimir: jamás sale el del día anterior con la fecha nueva
+  cierreActual = null;
+  document.getElementById("btnImprimirCierre").disabled = document.getElementById("btnEnviarCierre").disabled = true;
+  const c = FinanzasCalc.cierre(await DB.getAll("caja_movimientos"), dia, FechaNegocio);
+  if (turno !== cierreTurno) return;   // eligió otro día mientras tanto
+  cierreActual = c;
+  const hoy = FechaNegocio.hoy();
+  document.getElementById("cierreDiaInput").value = dia;
+  document.querySelectorAll("#cierreDias [data-cierre-dia]").forEach((b) => b.classList.toggle("active", FechaNegocio.sumarDias(hoy, Number(b.dataset.cierreDia)) === dia));
+  const fila = (txt, val, fuerte) => `<div style="display:flex; justify-content:space-between; gap:0.8rem; padding:0.2rem 0;${fuerte ? " font-weight:700;" : ""}"><span>${esc(txt)}</span><span>${money(val)}</span></div>`;
+  const hay = c.movs.length > 0;
+  document.getElementById("btnImprimirCierre").disabled = document.getElementById("btnEnviarCierre").disabled = !hay;
+  document.getElementById("cierreVista").innerHTML = `<p style="font-weight:700; margin:0.8rem 0 0.4rem;" data-cierre-titulo>${esc(diaCierreTexto(dia))}</p>` + (hay ? `
+    ${c.porCategoria.map((x) => fila(x.categoria, x.monto)).join("")}
+    <hr style="border:0; border-top:1px solid var(--line); margin:0.4rem 0;">
+    ${fila("Ingresos", c.ingresos, true)}
+    ${c.devuelto ? fila("Devoluciones y anulados", -c.devuelto) : ""}
+    ${c.egresos ? fila("Egresos", -c.egresos) : ""}
+    ${fila("Neto del día", c.neto, true)}
+    <hr style="border:0; border-top:1px solid var(--line); margin:0.4rem 0;">
+    ${METODO_CIERRE.filter(([k]) => c.porMetodo[k]).map(([k, t]) => fila("Cobrado en " + t.toLowerCase(), c.porMetodo[k])).join("")}
+    ${c.apertura ? fila("Apertura de caja", c.apertura) : ""}
+    ${fila("Efectivo que debe haber en caja", c.efectivoEnCaja, true)}
+    <details style="margin-top:0.6rem;"><summary style="cursor:pointer; min-height:44px; display:flex; align-items:center;">Ver los ${c.movs.length} movimientos</summary>
+      ${c.movs.map((m) => `<div style="display:flex; justify-content:space-between; gap:0.8rem; font-size:0.85rem; padding:0.25rem 0;"><span>${FechaNegocio.hora(m.fechaISO)} · ${esc(m.categoria || "")}${m.descripcion ? " · " + esc(m.descripcion) : ""}</span><span style="white-space:nowrap;">${m.tipo === "ingreso" ? "" : "−"}${money(m.monto)}</span></div>`).join("")}
+    </details>` : `<p class="hint" data-cierre-vacio>No hay movimientos de caja ese día.</p>`);
+}
+function textoCierre(c) {
+  return [`*ENTIMOTORS · Cierre de caja*`, diaCierreTexto(c.dia), "",
+    ...c.porCategoria.map((x) => `${x.categoria}: ${money(x.monto)}`), "",
+    `*Ingresos: ${money(c.ingresos)}*`,
+    ...(c.devuelto ? [`Devoluciones y anulados: ${money(-c.devuelto)}`] : []), ...(c.egresos ? [`Egresos: ${money(-c.egresos)}`] : []),
+    `*Neto del día: ${money(c.neto)}*`, "",
+    ...METODO_CIERRE.filter(([k]) => c.porMetodo[k]).map(([k, t]) => `${t}: ${money(c.porMetodo[k])}`),
+    ...(c.apertura ? [`Apertura de caja: ${money(c.apertura)}`] : []), `Efectivo que debe haber en caja: ${money(c.efectivoEnCaja)}`].join("\n");
+}
+document.getElementById("btnCierreCaja").addEventListener("click", async () => {
+  document.getElementById("cierreDiaInput").max = FechaNegocio.hoy();
+  document.getElementById("modalCierre").classList.add("active");
+  await pintarCierre(FechaNegocio.hoy());
+});
+document.getElementById("btnCerrarCierre").addEventListener("click", () => document.getElementById("modalCierre").classList.remove("active"));
+document.querySelectorAll("#cierreDias [data-cierre-dia]").forEach((b) => b.addEventListener("click", () => pintarCierre(FechaNegocio.sumarDias(FechaNegocio.hoy(), Number(b.dataset.cierreDia)))));
+document.getElementById("cierreDiaInput").addEventListener("change", (e) => { if (e.target.value) pintarCierre(e.target.value); });
+// sin número: WhatsApp pregunta a quién mandarlo. El texto ya está armado, así que se abre dentro del mismo toque.
+document.getElementById("btnEnviarCierre").addEventListener("click", () => {
+  if (cierreActual?.movs.length) window.open(`https://wa.me/?text=${encodeURIComponent(textoCierre(cierreActual))}`, "_blank");
+});
+document.getElementById("btnImprimirCierre").addEventListener("click", () => {
+  const c = cierreActual;
+  if (!c?.movs.length) return;
+  const ventana = abrirVentanaImpresion();
+  document.getElementById("cierreFecha").textContent = diaCierreTexto(c.dia);
+  document.getElementById("cierreItems").innerHTML = c.movs.map(m => `
     <tr>
       <td>${FechaNegocio.hora(m.fechaISO)}</td>
       <td>${m.tipo === "ingreso" ? "Ingreso" : "Egreso"}</td>
       <td>${esc(m.categoria)}</td>
       <td class="num">${money(m.monto)}</td>
     </tr>`).join("");
-
-  const ingresos = movsHoy.filter(m => m.tipo === "ingreso").reduce((s, m) => s + m.monto, 0);
-  const egresos = movsHoy.filter(m => m.tipo === "egreso").reduce((s, m) => s + m.monto, 0);
-  document.getElementById("cierreIngresos").textContent = money(ingresos);
-  document.getElementById("cierreEgresos").textContent = money(egresos);
-  document.getElementById("cierreNeto").textContent = money(ingresos - egresos);
-
-  const metodos = ["efectivo", "transferencia", "tarjeta"];
-  document.getElementById("cierrePorMetodo").innerHTML = metodos.map(met => {
-    const total = movsHoy.filter(m => m.tipo === "ingreso" && m.metodoPago === met).reduce((s, m) => s + m.monto, 0);
-    return `<div style="display:flex; justify-content:space-between; font-size:0.9rem;"><span>${met[0].toUpperCase() + met.slice(1)}</span><span>${money(total)}</span></div>`;
-  }).join("");
-
+  for (const [id, v] of [["cierreApertura", c.apertura], ["cierreIngresos", c.ingresos], ["cierreDevuelto", c.devuelto], ["cierreEgresos", c.egresos], ["cierreNeto", c.neto], ["cierreEfectivo", c.efectivoEnCaja]])
+    document.getElementById(id).textContent = money(v);
+  document.getElementById("cierrePorMetodo").innerHTML = METODO_CIERRE.map(([k, t]) =>
+    `<div style="display:flex; justify-content:space-between; font-size:0.9rem;"><span>${t}</span><span>${money(c.porMetodo[k])}</span></div>`).join("");
   imprimirPlantilla("cierreCajaPrint", "print-cierre", ventana);
 });
 
@@ -8468,6 +9423,7 @@ async function renderAjustes() {
   document.getElementById("cardEmpezarDeCero").style.display = nube ? "none" : "";
   document.getElementById("cardImport313").style.display = nube && currentUser?.rol === "admin" ? "" : "none";
   if (nube && currentUser?.rol === "admin") pintarEstadoImport313();
+  pintarFotosLocales().catch(() => {});
   prepararSeguridad();
 }
 
@@ -8889,7 +9845,7 @@ alHacerClicUnaVez(document.getElementById("btnForzarActualizacion"), buscarActua
    fecha e identificador, para que al restaurarlo se sepa exactamente de dónde
    salió y si el esquema es compatible. */
 
-const VERSION_APP = "3.16.1";
+const VERSION_APP = "3.17.1";
 const VERSION_RESPALDO = 2; // formato del archivo, no de la app
 
 async function armarRespaldo() {

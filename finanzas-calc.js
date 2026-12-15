@@ -99,5 +99,78 @@
     return c;
   }
 
-  global.FinanzasCalc = { FONDO: FONDO, clase: clase, caja: caja, porCobrar: porCobrar, entregadoSinCobrar: entregadoSinCobrar, resumenLocal: resumenLocal };
+  /**
+   * Cómo quedó (o va a quedar) cobrada una orden. Ya finalizada manda la NUBE (o.cobroNube): lo que se toque después en el teléfono no
+   * cambia el dinero. `perdido` = se eligió «Crédito» DESPUÉS de cobrarla de contado: ese crédito no existe y hay que avisarlo.
+   */
+  function cobroOrden(o, opc) {
+    var total = r2((o.items || []).reduce(function (s, it) { return s + (Number(it.cantidad) || 0) * (Number(it.precio) || 0); }, 0));
+    var local = { tipo: o.tipoCobro === "credito" ? "credito" : "contado", metodo: o.metodoPago, abonoMetodo: o.abonoMetodo, abono: Number(o.abonoInicial) || 0 };
+    var deNube = !!o.finalizada && o.cobroNube && o.cobroNube.tipo ? o.cobroNube : null;
+    // registro guardado por una versión anterior, sin cobroNube: si no existe su crédito, la nube la cobró de contado
+    if (!deNube && o.finalizada && opc && opc.sinCredito && local.tipo === "credito") deNube = { tipo: "contado", metodo: local.metodo, abono: 0 };
+    var c = deNube || local, credito = c.tipo === "credito";
+    var abono = credito ? r2(Math.min(Math.max(0, Number(c.abono) || 0), total)) : 0;
+    var abonoLocal = r2(Math.min(Math.max(0, local.abono), total));
+    return {
+      registrado: !!o.finalizada, tipo: credito ? "credito" : "contado", metodo: (credito ? c.abonoMetodo : c.metodo) || "efectivo",
+      total: total, abono: abono, saldo: credito ? r2(total - abono) : 0,
+      perdido: deNube && !credito && local.tipo === "credito" ? { abono: abonoLocal, saldo: r2(total - abonoLocal) } : null,
+    };
+  }
+
+  /** Cierre de caja de UN día empresarial ("YYYY-MM-DD"), con las mismas clases de movimiento que `caja`. La apertura no es una venta. */
+  function cierre(movs, dia, F) {
+    F = F || global.FechaNegocio;
+    var porUid = {}, cat = {}, metodos = { efectivo: 0, transferencia: 0, tarjeta: 0 };
+    (movs || []).forEach(function (m) { if (m.uid) porUid[m.uid] = m; });
+    var t = { dia: dia, apertura: 0, ingresos: 0, devuelto: 0, egresos: 0, efectivoEnCaja: 0 };
+    var delDia = (movs || []).filter(function (m) { return F.diaDe(m.fechaISO) === dia; })
+      .sort(function (a, b) { return String(a.fechaISO).localeCompare(String(b.fechaISO)); });
+    delDia.forEach(function (m) {
+      var c = clase(m, porUid), monto = Number(m.monto) || 0, met = metodos[m.metodoPago] === undefined ? "efectivo" : m.metodoPago;
+      var cobro = c === "cobro" ? monto : (c === "devolucion" || c === "cobro_revertido") ? -monto : 0;
+      if (c === "cobro") t.ingresos += monto;
+      else if (cobro) t.devuelto += monto;
+      if (c === "gasto") t.egresos += monto;
+      if (c === "gasto_revertido") t.egresos -= monto;
+      if (cobro) {
+        metodos[met] += cobro;
+        var nombre = (m.reversoDe && porUid[m.reversoDe] ? porUid[m.reversoDe].categoria : m.categoria) || "Sin categoría";
+        cat[nombre] = (cat[nombre] || 0) + cobro;
+      }
+      var original = m.reversoDe ? porUid[m.reversoDe] : m, esCierre = !!original && original.categoria === "Cierre de caja";
+      if (c === "fondo" && !esCierre) t.apertura += m.tipo === "ingreso" ? monto : -monto;
+      if (met === "efectivo" && !esCierre) t.efectivoEnCaja += m.tipo === "ingreso" ? monto : -monto;
+    });
+    t.neto = t.ingresos - t.devuelto - t.egresos;
+    Object.keys(t).forEach(function (k) { if (k !== "dia") t[k] = r2(t[k]); });
+    Object.keys(metodos).forEach(function (k) { metodos[k] = r2(metodos[k]); });
+    t.porMetodo = metodos; t.movs = delDia;
+    t.porCategoria = Object.keys(cat).map(function (k) { return { categoria: k, monto: r2(cat[k]) }; }).sort(function (a, b) { return b.monto - a.monto; });
+    return t;
+  }
+
+  /** Mano de obra y repuestos por separado (pedido 14). Un renglón viejo sin tipo ni producto NO se adivina: «sin clasificar». */
+  function desglose(items) {
+    var t = { manoObra: 0, repuestos: 0, sinClasificar: 0, total: 0 };
+    (items || []).forEach(function (it) {
+      var m = (Number(it.cantidad) || 0) * (Number(it.precio) || 0);
+      var rep = it.tipo === "repuesto_inventario" || it.tipo === "repuesto_manual" || (!it.tipo && (it.inventarioUid || it.inventarioId != null || it.origenInventarioId != null));
+      t[it.tipo === "mano_obra" ? "manoObra" : rep ? "repuestos" : "sinClasificar"] += m; t.total += m;
+    });
+    Object.keys(t).forEach(function (k) { t[k] = r2(t[k]); });
+    return t;
+  }
+
+  /** Costo de compra nuevo frente al anterior, y lo que se gana por unidad con el precio de venta de hoy (pedido 16). */
+  function cambioCosto(antes, ahora, precioVenta) {
+    antes = Number(antes) || 0; ahora = Number(ahora) || 0;
+    var d = r2(ahora - antes), g = r2((Number(precioVenta) || 0) - ahora);
+    return { sentido: !(antes > 0) ? "nuevo" : d > 0 ? "subio" : d < 0 ? "bajo" : "igual", diferencia: Math.abs(d),
+      porcentaje: antes > 0 ? Math.round(Math.abs(d) / antes * 1000) / 10 : null, ganancia: g, pierde: g < 0 };
+  }
+  function costoUnitario(totalPagado, cantidad) { return Number(cantidad) > 0 && Number(totalPagado) >= 0 ? r2(Number(totalPagado) / Number(cantidad)) : null; }
+
+  global.FinanzasCalc = { desglose: desglose, cambioCosto: cambioCosto, costoUnitario: costoUnitario, cobroOrden: cobroOrden, cierre: cierre, FONDO: FONDO, clase: clase, caja: caja, porCobrar: porCobrar, entregadoSinCobrar: entregadoSinCobrar, resumenLocal: resumenLocal };
 })(typeof window !== "undefined" ? window : this);

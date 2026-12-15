@@ -89,6 +89,20 @@
   /** ordenes/<orden_uuid>/<foto_uuid>.jpg — SINGLE_WORKSHOP, sin taller_id (SYNC-6 sección 10). */
   function ruta(ordenUid, fotoUid) { return "ordenes/" + ordenUid + "/" + (fotoUid || uuid()) + ".jpg"; }
 
+  /* 3.17.1: a dónde va cada foto. `entidad` es la del registro de la cola y `carpeta` la de Storage (las políticas de sync-17b exigen
+     exactamente <carpeta>/<id>/<uuid>.jpg). "orden" = la evidencia del mecánico, como siempre: un blob de 3.17.0 no trae `destino`. */
+  var DESTINOS = {
+    orden: { entidad: "ordenes", carpeta: "ordenes" },
+    avance: { entidad: "ordenes", carpeta: "ordenes" },
+    presupuesto: { entidad: "ordenes", carpeta: "ordenes" },
+    trabajo_rapido: { entidad: "trabajos_rapidos", carpeta: "trabajos_rapidos" },
+  };
+  function destinoDe(b) { return b.destino || "orden"; }
+  function esDeLaCola(b) { var d = DESTINOS[destinoDe(b)]; return !!d && d.entidad === b.entidad; }
+  function rutaDe(destino, uid, fotoUid) {
+    return destino === "trabajo_rapido" ? DESTINOS.trabajo_rapido.carpeta + "/" + uid + "/" + (fotoUid || uuid()) + ".jpg" : ruta(uid, fotoUid);
+  }
+
   function conTimeout(promesaFetch, ms) {
     return Promise.race([
       promesaFetch,
@@ -214,10 +228,16 @@
   }
 
   /* ---------------- cola offline (bd.blobs, sync-db.js) ---------------- */
-  /** Encola una foto pendiente. NUNCA base64: se guarda el Blob tal cual. */
+  /** Encola una foto pendiente. NUNCA base64: se guarda el Blob tal cual. o = {ordenUid | trabajoUid, blob, destino?, esperaOp?}.
+      operationId = id propio y repetible (fotos viejas del teléfono, fotos-migrar.js); migrada = la copia local sigue en la orden hasta ligarla.
+      esperaOp = op_id del outbox que tiene que haberse enviado antes (el trabajo rápido, que todavía no existe en la nube). */
   function encolar(bd, o) {
+    var destino = o.destino || "orden", d = DESTINOS[destino];
+    if (!d) throw new Error("Destino de foto desconocido: " + destino);
+    var uid = destino === "trabajo_rapido" ? o.trabajoUid : o.ordenUid;
+    if (!uid) throw new Error("La foto no tiene a qué registro ligarse");
     var registro = {
-      entidad: "ordenes", uid: o.ordenUid, operation_id: uuid(), estado: "pendiente",
+      entidad: d.entidad, uid: uid, destino: destino, esperaOp: o.esperaOp || null, operation_id: o.operationId || uuid(), migrada: !!o.migrada, estado: "pendiente",
       archivo: o.blob, nombre_archivo: o.nombreArchivo || (uuid() + ".jpg"),
       creado_en: Date.now(), intentos: 0,
     };
@@ -225,16 +245,17 @@
   }
   /** Fotos que la nube rechazó de forma definitiva (orden reasignada/cerrada, sin permiso): para «⚠ Por revisar». */
   function rechazadas(bd) {
-    return bd.blobs.todos().then(function (todos) { return todos.filter(function (b) { return b.entidad === "ordenes" && b.estado === "rechazada"; }); });
+    return bd.blobs.todos().then(function (todos) { return todos.filter(function (b) { return esDeLaCola(b) && b.estado === "rechazada"; }); });
   }
   function pendientes(bd, ordenUid) {
     return bd.blobs.todos().then(function (todos) {
-      return todos.filter(function (b) { return b.entidad === "ordenes" && (!ordenUid || b.uid === ordenUid) && b.estado === "pendiente"; });
+      return todos.filter(function (b) { return esDeLaCola(b) && (!ordenUid || b.uid === ordenUid) && b.estado === "pendiente"; });
     });
   }
 
   /** Sube en orden cada blob pendiente de una orden. Nunca revienta: cada intento fallido queda registrado.
-      o = {bd, ordenUid, baseUrl, anonKey, bucket, obtenerToken, refrescar, alSubirUna(path, registro)}. */
+      o = {bd, ordenUid, baseUrl, anonKey, bucket, obtenerToken, refrescar, alSubirUna(path, registro), opPendiente(opId)}.
+      registro.destino dice con qué RPC se liga. */
   function esperaMs(intentos) {
     var e = global.SyncEngine && global.SyncEngine.puras && global.SyncEngine.puras.esperaMs;
     return e ? e(intentos) : Math.min(2000 * Math.pow(2, Math.max(0, intentos - 1)), 300000);
@@ -251,6 +272,12 @@
     }
     return procesarSinCandado(o);
   }
+  /** ¿Sigue sin enviarse la operación que esta foto espera? Ante la duda, sí: llegar antes que su registro sería un rechazo definitivo. */
+  function debeEsperar(o, b) {
+    if (!b.esperaOp) return Promise.resolve(false);
+    if (!o.opPendiente) return Promise.resolve(true);
+    return Promise.resolve().then(function () { return o.opPendiente(b.esperaOp); }).then(function (si) { return si !== false; }, function () { return true; });
+  }
   function procesarSinCandado(o) {
     var ahora = (o.ahora || Date.now)();
     return pendientes(o.bd, o.ordenUid).then(function (lista) {
@@ -260,40 +287,46 @@
         cadena = cadena.then(function () {
           if (detenido) { resultado.pendientes++; return; }                             // sin sesión / sin red: ni se intenta
           if ((b.siguiente_en || 0) > ahora) { resultado.pendientes++; return; }       // esperando su reintento
-          var path = ruta(b.uid, b.operation_id);
-          var base = { baseUrl: o.baseUrl, anonKey: o.anonKey, bucket: o.bucket || "entimotors-taller", path: path, obtenerToken: o.obtenerToken, refrescar: o.refrescar, fetch: o.fetch };
-          var ligar = function () {
-            // primero se LIGA (durable, idempotente) y recién después se borra el blob: un cierre entre ambos no pierde la foto
-            return Promise.resolve(o.alSubirUna ? o.alSubirUna(path, b) : null).then(function () { return o.bd.blobs.borrar(b.id); })
-              .then(function () { resultado.subidas++; });
-          };
-          return subir(Object.assign({ blob: b.archivo }, base)).then(function (r) {
-            if (r.ok) return ligar();
-            if (r.clase === "auth") { detenido = "auth"; resultado.pendientes++; return; }   // pausa: no gasta intentos
-            if (r.clase === "permiso" || r.clase === "conflicto") {
-              // ¿ya estaba arriba (reintento de una subida que sí llegó)? — ruta única por operation_id
-              return existe(base).then(function (e) {
-                if (e.ok && e.existe) return ligar();
-                if (!e.ok) { resultado.pendientes++; return actualizarBlob(o.bd, b, { intentos: (b.intentos || 0) + 1, siguiente_en: ahora + esperaMs((b.intentos || 0) + 1), error: "no se pudo comprobar" }); }
-                resultado.rechazadas++;
-                return actualizarBlob(o.bd, b, { estado: "rechazada", error: r.mensaje, error_clase: r.clase });
-              });
-            }
-            if (r.clase === "validacion") {
-              resultado.rechazadas++;
-              return actualizarBlob(o.bd, b, { estado: "rechazada", error: r.mensaje, error_clase: r.clase });
-            }
-            // red / servidor / límite: se reintenta más tarde con espera creciente; sin red, no se sigue con las demás
-            if (r.clase === "red") detenido = "red";
-            resultado.pendientes++;
-            return actualizarBlob(o.bd, b, { intentos: (b.intentos || 0) + 1, siguiente_en: ahora + esperaMs((b.intentos || 0) + 1), error: r.mensaje });
+          return debeEsperar(o, b).then(function (espera) {
+            if (espera) { resultado.pendientes++; return; }                            // ni PUT ni intento gastado
+            return subirUna(b);
           });
         });
       });
+      function subirUna(b) {
+        var path = rutaDe(destinoDe(b), b.uid, b.operation_id), registro = Object.assign({}, b, { destino: destinoDe(b) });
+        var base = { baseUrl: o.baseUrl, anonKey: o.anonKey, bucket: o.bucket || "entimotors-taller", path: path, obtenerToken: o.obtenerToken, refrescar: o.refrescar, fetch: o.fetch };
+        var ligar = function () {
+          // primero se LIGA (durable, idempotente) y recién después se borra el blob: un cierre entre ambos no pierde la foto
+          return Promise.resolve(o.alSubirUna ? o.alSubirUna(path, registro) : null).then(function () { return o.bd.blobs.borrar(b.id); })
+            .then(function () { resultado.subidas++; });
+        };
+        return subir(Object.assign({ blob: b.archivo }, base)).then(function (r) {
+          if (r.ok) return ligar();
+          if (r.clase === "auth") { detenido = "auth"; resultado.pendientes++; return; }   // pausa: no gasta intentos
+          if (r.clase === "permiso" || r.clase === "conflicto") {
+            // ¿ya estaba arriba (reintento de una subida que sí llegó)? — ruta única por operation_id
+            return existe(base).then(function (e) {
+              if (e.ok && e.existe) return ligar();
+              if (!e.ok) { resultado.pendientes++; return actualizarBlob(o.bd, b, { intentos: (b.intentos || 0) + 1, siguiente_en: ahora + esperaMs((b.intentos || 0) + 1), error: "no se pudo comprobar" }); }
+              resultado.rechazadas++;
+              return actualizarBlob(o.bd, b, { estado: "rechazada", error: r.mensaje, error_clase: r.clase });
+            });
+          }
+          if (r.clase === "validacion") {
+            resultado.rechazadas++;
+            return actualizarBlob(o.bd, b, { estado: "rechazada", error: r.mensaje, error_clase: r.clase });
+          }
+          // red / servidor / límite: se reintenta más tarde con espera creciente; sin red, no se sigue con las demás
+          if (r.clase === "red") detenido = "red";
+          resultado.pendientes++;
+          return actualizarBlob(o.bd, b, { intentos: (b.intentos || 0) + 1, siguiente_en: ahora + esperaMs((b.intentos || 0) + 1), error: r.mensaje });
+        });
+      }
       return cadena.then(function () { if (detenido) resultado.detenido = detenido; return resultado; });
     });
   }
 
-  global.SyncFotos = { comprimir: comprimir, ruta: ruta, subir: subir, firmar: firmar, existe: existe, clasificarStorage: clasificarStorage,
+  global.SyncFotos = { comprimir: comprimir, ruta: ruta, rutaDe: rutaDe, subir: subir, firmar: firmar, existe: existe, clasificarStorage: clasificarStorage,
     encolar: encolar, pendientes: pendientes, rechazadas: rechazadas, procesarCola: procesarCola };
 })(typeof window !== "undefined" ? window : this);

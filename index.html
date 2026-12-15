@@ -412,7 +412,9 @@
     input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=file]) { min-height: 44px; }
     .btn, .acciones button, .acciones-renglon button { min-width: 44px; min-height: 44px; }
     .btn, .cat-chip { display: inline-flex; align-items: center; justify-content: center; }
+    #trabajoRapidoMetodo .seg-opt { min-height: 52px; }
   }
+  #trabajoRapidoMetodo .seg-opt { font-size: 1rem; padding: 0.8rem 0.5rem; }
 
   .cot-totales { display: grid; gap: 0.25rem; margin-bottom: 0.9rem; font-size: 0.88rem; }
   .cot-totales div { display: flex; justify-content: space-between; }
@@ -451,6 +453,10 @@
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   tr:last-child td { border-bottom: none; }
 
+  .foto-orden { position: relative; display: inline-block; }
+  .foto-orden .foto-quitar { position: absolute; top: -0.4rem; right: -0.4rem; width: 1.9rem; height: 1.9rem; padding: 0; border-radius: 50%; border: 1px solid var(--border); background: var(--panel); color: var(--red); font-size: 0.85rem; cursor: pointer; }
+  .foto-orden .foto-subiendo { position: absolute; left: 0; right: 0; bottom: 0; padding: 0.15rem; font-size: 0.65rem; text-align: center; background: rgba(0,0,0,0.65); color: #fff; border-radius: 0 0 0.4rem 0.4rem; }
+  img[data-ver-foto] { cursor: zoom-in; }
   .photos { display: flex; gap: 0.6rem; flex-wrap: wrap; margin-top: 0.6rem; }
   .photos img { width: 76px; height: 76px; object-fit: cover; border-radius: 0.4rem; border: 1px solid var(--border); }
   .thumb-sm { width: 40px; height: 40px; border-radius: 0.4rem; object-fit: cover; border: 1px solid var(--border); }
@@ -1042,6 +1048,7 @@
   .aviso-fuerte.peligro { background: var(--red-soft); border-color: var(--red-border); }
   .compartir-archivo span.peso { font-size: 0.75rem; color: var(--text-faint); }
   /* la línea de "queda debiendo" es el dato que el cliente pregunta de una vez */
+  .aviso-cobro { background: var(--amber-soft); color: var(--amber); border-radius: 10px; padding: 0.6rem 0.75rem; margin: 0 0 0.7rem; font-size: 0.88rem; font-weight: 600; }
   .saldo-aviso {
     display: flex; justify-content: space-between; align-items: baseline; gap: 0.5rem;
     background: var(--amber-soft); border: 1px solid rgba(245,165,36,0.32); border-radius: 0.55rem;
@@ -1068,6 +1075,8 @@
   .pos-prod .nom { font-size: 0.82rem; font-weight: 600; }
   .pos-prod .pr { font-family: 'Teko', sans-serif; font-size: 1.1rem; color: var(--red); }
   .pos-prod .st { font-size: 0.7rem; color: var(--text-faint); }
+  .entrada-pend { display: inline-block; font-size: 0.72rem; font-weight: 600; color: var(--amber); background: var(--amber-soft); border-radius: 999px; padding: 0.05rem 0.45rem; white-space: nowrap; }
+  .pos-cart-mec { font-size: 0.72rem; color: var(--text-faint); }
   .pos-cart-item { display: flex; align-items: center; gap: 0.5rem; padding: 0.5rem 0; border-bottom: 1px solid var(--border); }
   .pos-cart-item .nom { flex: 1; font-size: 0.82rem; }
   .pos-qty { display: flex; align-items: center; gap: 0.3rem; }
@@ -1311,7 +1320,21 @@
       <p class="hint" id="miTrabajoVivo" style="margin:-0.4rem 0 0.8rem;"></p>
       <h3 class="font-display" style="font-size:0.95rem; margin:0 0 0.5rem;">Historial de mensajes <span class="badge" id="miTrabajoMsgBadge" style="display:none;"></span></h3>
       <div id="miTrabajoMensajes" style="margin-bottom:1.2rem;"></div>
-      <h3 class="font-display" style="font-size:0.95rem; margin:0 0 0.5rem;">Mis citas</h3>
+      <div id="miTrabajoRapidoBox" style="display:none; margin-bottom:1.2rem;">
+        <div style="display:flex; justify-content:space-between; gap:0.6rem; align-items:center; margin-bottom:0.5rem; flex-wrap:wrap;">
+          <h3 class="font-display" style="font-size:0.95rem; margin:0;">Mis trabajos rápidos de hoy</h3>
+          <button type="button" class="btn primary small" id="btnTrabajoRapido">＋ Trabajo rápido</button>
+        </div>
+        <div id="miTrabajoRapidos"></div>
+      </div>
+      <div style="display:flex; justify-content:space-between; gap:0.6rem; align-items:center; margin-bottom:0.5rem; flex-wrap:wrap;">
+        <h3 class="font-display" style="font-size:0.95rem; margin:0;" id="miTrabajoCitasTitulo">Mis citas</h3>
+        <button type="button" class="btn primary small" id="btnAgendarCitaMec" style="display:none;">＋ Agendar</button>
+      </div>
+      <div class="seg-toggle" id="miCitasFiltro" style="display:none; margin-bottom:0.6rem;">
+        <button type="button" class="seg-opt active" data-filtro="mias">Mis citas</button>
+        <button type="button" class="seg-opt" data-filtro="taller">Agenda del taller</button>
+      </div>
       <div id="miTrabajoCitas"></div>
       <h3 class="font-display" style="font-size:0.95rem; margin:1.2rem 0 0.5rem;">Mis órdenes abiertas</h3>
       <div id="miTrabajoOrdenes"></div>
@@ -1456,6 +1479,8 @@
           <button class="btn wa" id="btnEnviarFacturaWA" style="display:none;">📲 Enviar factura</button>
           <button class="btn ghost" id="btnImprimirFactura" style="display:none;">🖨 Imprimir factura</button>
           <button class="btn ghost" id="btnRetroceder">&larr; Retroceder etapa</button>
+          <!-- 3.17.0: deshace el cobro (reabrir_orden, PIN del propietario) para corregir los renglones y volver a cobrar -->
+          <button class="btn ghost" id="btnCorregirOrden" style="display:none;">✏️ Corregir orden cobrada</button>
           <button class="btn primary" id="btnAvanzar">Avanzar a la siguiente etapa &rarr;</button>
         </div>
       </div>
@@ -1589,11 +1614,32 @@
     <section class="view fin-view" id="view-finanzas">
       <div class="view-head">
         <div><h2>Finanzas y caja</h2><p>Lo cobrado (dinero que entró), lo que se debe y la utilidad bruta con el costo histórico de cada repuesto. Día de Honduras.</p></div>
-        <button class="btn ghost small" id="btnImprimirCierre">🖨 Cierre del día</button>
+        <button class="btn ghost small" id="btnCierreCaja">🧾 Cierre de caja</button>
       </div>
 
       <div class="fin-section-label">Resumen financiero</div>
       <div class="widget-grid" id="finanzasResumen"></div>
+
+      <!-- 3.17.0 (Parte B): trabajos rápidos de los mecánicos. Solo nube y solo admin/cajero; vacío = no se muestra. -->
+      <div id="finTrabajosBox" style="display:none;">
+        <div class="dash-section-head" style="margin-top:1.2rem;">
+          <h3>Por confirmar</h3>
+          <span class="demo-flag">Trabajos rápidos que anotó un mecánico: el dinero entra a caja cuando tocas «Recibí el dinero»</span>
+        </div>
+        <div id="finTrabajosPorConfirmar"></div>
+      </div>
+      <div id="finTrabajosResumenBox" style="display:none;">
+        <div class="dash-section-head" style="margin-top:1.2rem;">
+          <h3>Trabajos rápidos por mecánico</h3>
+          <span class="demo-flag">Mano de obra cobrada a nombre de cada mecánico (trabajo rápido o «Cobrar servicio»), por día de cobro y sin lo devuelto. No es el cuadre de caja del día.</span>
+        </div>
+        <div class="pos-cats" id="finTrabajosPeriodo">
+          <button type="button" class="cat-chip active" data-periodo-trabajos="hoy">Hoy</button>
+          <button type="button" class="cat-chip" data-periodo-trabajos="semana">Semana</button>
+          <button type="button" class="cat-chip" data-periodo-trabajos="mes">Mes</button>
+        </div>
+        <div id="finTrabajosResumen"></div>
+      </div>
 
       <div class="dash-section-head" style="margin-top:1.2rem;">
         <h3>Rendimiento por área y mecánico</h3>
@@ -1609,7 +1655,7 @@
       <div class="card fin-table-card">
         <div class="table-scroll">
         <table class="tabla-tarjetas" data-etiquetas="auto" data-principal="0">
-          <thead><tr><th>Mecánico</th><th class="num">Pendientes</th><th class="num">Completados</th><th class="num">Producido</th><th class="num">Promedio</th></tr></thead>
+          <thead><tr><th>Mecánico</th><th class="num">Pendientes</th><th class="num">Completados</th><th class="num">Mano de obra</th><th class="num">Repuestos</th><th class="num">Sin clasificar</th><th class="num">Producido</th><th class="num">Promedio</th></tr></thead>
           <tbody id="rendimientoBody"></tbody>
         </table>
         </div>
@@ -1809,6 +1855,12 @@
         <p class="hint" style="margin:0.35rem 0 0;" id="ultimoRespaldoInfo"></p>
       </div>
 
+      <div class="card" style="margin-top:1rem; display:none;" id="cardFotosLocales">
+        <h3 class="font-display" style="font-size:0.95rem; margin-bottom:0.4rem;">Fotos guardadas solo en este teléfono</h3>
+        <p class="hint" style="margin-top:0;" id="fotosLocalesTexto"></p>
+        <button type="button" class="btn primary small" id="btnSubirFotosLocales">Subir a la nube</button>
+      </div>
+
       <div class="card" style="margin-top:1rem; display:none;" id="cardImport313">
         <h3 class="font-display" style="font-size:0.95rem; margin-bottom:0.4rem;" id="import313Titulo">Pasar los datos de la versión 3.13 a la nube</h3>
         <p class="hint" style="margin-top:0;">Lleva a la nube lo que el taller guardaba en el teléfono. Primero te mostramos qué trae y nada se sube hasta que confirmes. El teléfono y el archivo no se borran.</p>
@@ -1859,6 +1911,33 @@
   <div style="text-align:center; margin-top:0.4rem;">¡Gracias por su compra!</div>
 </div>
 
+<!-- Modal: una foto en grande (3.17.1) -->
+<div class="modal-bg" id="modalFoto">
+  <div class="modal">
+    <img id="modalFotoImg" alt="Foto en grande" style="display:block; width:100%; max-height:75vh; object-fit:contain; border-radius:0.6rem;">
+    <div class="modal-actions"><button type="button" class="btn" id="btnCerrarFoto">Cerrar</button></div>
+  </div>
+</div>
+
+<!-- Modal: cierre de caja de cualquier día (3.17.1, pedido 13). Se calcula con los movimientos guardados: no hace falta haberlo «hecho» ese día. -->
+<div class="modal-bg" id="modalCierre">
+  <div class="modal">
+    <h3>🧾 Cierre de caja</h3>
+    <div class="pos-cats" id="cierreDias">
+      <button type="button" class="cat-chip" data-cierre-dia="0">Hoy</button>
+      <button type="button" class="cat-chip" data-cierre-dia="-1">Ayer</button>
+    </div>
+    <label for="cierreDiaInput">Otro día</label>
+    <input type="date" id="cierreDiaInput">
+    <div id="cierreVista" aria-live="polite"></div>
+    <div class="modal-actions" style="flex-wrap:wrap;">
+      <button class="btn ghost" id="btnCerrarCierre">Cerrar</button>
+      <button class="btn ghost" id="btnEnviarCierre">📲 Enviar</button>
+      <button class="btn primary" id="btnImprimirCierre">🖨 Imprimir</button>
+    </div>
+  </div>
+</div>
+
 <!-- Plantilla de impresión: cierre de caja del día -->
 <div id="cierreCajaPrint">
   <div class="factura-header">
@@ -1872,9 +1951,12 @@
     <thead><tr><th>Hora</th><th>Tipo</th><th>Categoría</th><th class="num">Monto</th></tr></thead>
     <tbody id="cierreItems"></tbody>
   </table>
+  <div class="factura-total">Apertura de caja: <span id="cierreApertura"></span></div>
   <div class="factura-total">Ingresos: <span id="cierreIngresos"></span></div>
+  <div class="factura-total">Devoluciones y anulados: <span id="cierreDevuelto"></span></div>
   <div class="factura-total">Egresos: <span id="cierreEgresos"></span></div>
   <div class="factura-total">Neto del día: <span id="cierreNeto"></span></div>
+  <div class="factura-total">Efectivo que debe haber en caja: <span id="cierreEfectivo"></span></div>
   <div class="factura-block" style="margin-top:1rem;">
     <b>Por método de pago</b>
     <div id="cierrePorMetodo"></div>
@@ -2270,10 +2352,14 @@
 <div class="modal-bg" id="modalServicioPOS">
   <div class="modal">
     <h3>Cobrar servicio</h3>
-    <p class="hint">Para mano de obra u otros cobros que no están en el inventario.</p>
+    <label id="servicioPOSClaseLabel">¿Qué vas a cobrar?</label>
+    <div class="seg-toggle" id="servicioPOSClase" role="group" aria-labelledby="servicioPOSClaseLabel">
+      <button type="button" class="seg-opt active" data-clase="mano_obra">🔧 Mano de obra</button>
+      <button type="button" class="seg-opt" data-clase="repuesto_manual">📦 Producto fuera de inventario</button>
+    </div>
     <label>Nombre del cliente (opcional)</label>
     <input type="text" id="servicioPOSCliente" placeholder="Si no está registrado, escribe su nombre para la factura">
-    <label>Nombre del servicio</label>
+    <label id="servicioPOSNombreLabel" for="servicioPOSNombre">Nombre del servicio</label>
     <input type="text" id="servicioPOSNombre" placeholder="Ej. Mano de obra, revisión general…">
     <div class="field-row" style="grid-template-columns:1fr 1fr;">
       <div><label>Cantidad</label><input type="number" id="servicioPOSCantidad" value="1" min="1"></div>
@@ -2286,6 +2372,11 @@
     </div>
 
     <div id="servicioPOSContadoBox">
+      <div id="servicioPOSMecanicoBox" style="display:none;">
+        <label for="servicioPOSMecanico">Mecánico</label>
+        <select id="servicioPOSMecanico"><option value="">Sin mecánico</option></select>
+        <p class="hint" style="margin-top:-0.5rem;">Quién hizo el trabajo: cuenta en su resumen de trabajos, al cobrar ahora o desde el carrito.</p>
+      </div>
       <label>Método de pago</label>
       <select id="servicioPOSMetodo">
         <option value="efectivo">Efectivo</option>
@@ -2300,6 +2391,7 @@
     </div>
 
     <div id="servicioPOSCreditoBox" style="display:none;">
+      <p class="hint" id="servicioPOSMecanicoCreditoHint" style="display:none;">En crédito no se registra el mecánico.</p>
       <label>¿Abonó algo ahora? (L.)</label>
       <input type="number" id="servicioPOSAbono" min="0" step="0.01" placeholder="0.00">
       <div id="servicioPOSAbonoMetodoBox" style="display:none;">
@@ -2365,12 +2457,80 @@
       <div class="card"><span class="eyebrow" style="font-family:'Teko',sans-serif; font-size:0.75rem; letter-spacing:0.1em; color:var(--text-faint); text-transform:uppercase;">Cantidad</span><div class="big" style="font-family:'Teko',sans-serif; font-size:1.6rem; font-weight:700;" id="repDetalleCantidad"></div></div>
       <div class="card"><span class="eyebrow" style="font-family:'Teko',sans-serif; font-size:0.75rem; letter-spacing:0.1em; color:var(--text-faint); text-transform:uppercase;">Precio</span><div class="big" style="font-family:'Teko',sans-serif; font-size:1.6rem; font-weight:700;" id="repDetallePrecio"></div></div>
     </div>
+    <div id="repDetalleCompras" style="margin-top:0.9rem;"></div>
     <div class="modal-actions">
       <button class="btn ghost" id="btnCerrarRepuestoDetalle">Cerrar</button>
       <button class="btn ghost" id="btnAjustarStock" style="display:none;">Ajustar stock</button>
       <button class="btn" id="btnEntradaStock" style="display:none;">＋ Entrada</button>
       <button class="btn primary" id="btnEditarRepuesto">Editar</button>
     </div>
+  </div>
+</div>
+
+<!-- Modal: trabajo rápido del mecánico (3.17.0). Lo que cobró por un trabajo suelto; el dueño lo confirma al recibir el dinero. -->
+<div class="modal-bg" id="modalTrabajoRapido">
+  <div class="modal">
+    <h3>＋ Trabajo rápido</h3>
+    <p class="hint" style="margin-top:0;">Para un trabajo sin orden. Queda «por confirmar» hasta que el dueño reciba el dinero.</p>
+    <label for="trabajoRapidoDescripcion">¿Qué hiciste?</label>
+    <input type="text" id="trabajoRapidoDescripcion" maxlength="200" autocomplete="off" placeholder="Ej. Cambio de aceite">
+    <label for="trabajoRapidoPrecio">Precio (L.)</label>
+    <input type="number" id="trabajoRapidoPrecio" step="0.01" min="0" inputmode="decimal">
+    <label>¿Cómo te pagaron?</label>
+    <div class="seg-toggle" id="trabajoRapidoMetodo">
+      <button type="button" class="seg-opt active" data-metodo="efectivo">💵 Efectivo</button>
+      <button type="button" class="seg-opt" data-metodo="transferencia">🏦 Transferencia</button>
+    </div>
+    <label for="trabajoRapidoPlaca">Placa · opcional</label>
+    <input type="text" id="trabajoRapidoPlaca" maxlength="15" autocomplete="off">
+    <label class="btn" for="trabajoRapidoFoto" style="cursor:pointer; margin:0.8rem 0 0.5rem;" id="trabajoRapidoFotoBoton">📷 Foto · opcional</label>
+    <input type="file" id="trabajoRapidoFoto" accept="image/*" style="display:none;">
+    <div class="photos" id="trabajoRapidoFotoVista" style="display:none; margin:0 0 0.6rem;"></div>
+    <p class="aviso-error" id="trabajoRapidoError" role="alert" style="color:var(--red); margin:0 0 0.6rem;"></p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="btnCancelarTrabajoRapido">Cancelar</button>
+      <button class="btn primary" id="btnGuardarTrabajoRapido">Guardar trabajo</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: el mecánico agenda o mueve una cita (3.17.1). Sin señal queda pendiente y se envía sola. -->
+<div class="modal-bg" id="modalCitaMec">
+  <div class="modal">
+    <h3 id="citaMecTitulo">＋ Agendar cita</h3>
+    <p class="hint" style="margin-top:0;" id="citaMecHint">Queda en la agenda del taller. Si no hay señal, se envía sola al volver la red.</p>
+    <div style="display:flex; gap:0.6rem;">
+      <div style="flex:1;"><label for="citaMecFecha">Fecha</label><input type="date" id="citaMecFecha"></div>
+      <div style="flex:1;"><label for="citaMecHora">Hora</label><input type="time" id="citaMecHora" step="900"></div>
+    </div>
+    <div id="citaMecDatos">
+      <label for="citaMecNombre">Cliente</label>
+      <input type="text" id="citaMecNombre" maxlength="80" autocomplete="off">
+      <label for="citaMecTelefono">Teléfono · opcional</label>
+      <input type="tel" id="citaMecTelefono" maxlength="20" autocomplete="off" inputmode="tel">
+      <label for="citaMecMotivo">Motivo</label>
+      <input type="text" id="citaMecMotivo" maxlength="200" autocomplete="off" placeholder="Ej. Cambio de aceite">
+      <label>¿Para quién?</label>
+      <div class="seg-toggle" id="citaMecPara">
+        <button type="button" class="seg-opt active" data-para="mi">Para mí</button>
+        <button type="button" class="seg-opt" data-para="nadie">Sin asignar</button>
+      </div>
+    </div>
+    <p class="aviso-error" id="citaMecError" role="alert" style="color:var(--red); margin:0.6rem 0;"></p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="btnCancelarCitaMec">Cancelar</button>
+      <button class="btn primary" id="btnGuardarCitaMec">Guardar cita</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: qué hizo un mecánico en el rango elegido (3.17.1, pedido 14) -->
+<div class="modal-bg" id="modalMecanicoTrabajo">
+  <div class="modal">
+    <h3 id="mecTrabajoNombre">Mecánico</h3>
+    <p class="hint" style="margin-top:0;" id="mecTrabajoRango"></p>
+    <div id="mecTrabajoLista"></div>
+    <div class="modal-actions"><button class="btn ghost" id="btnCerrarMecTrabajo">Cerrar</button></div>
   </div>
 </div>
 
@@ -2386,10 +2546,18 @@
       <button type="button" class="btn" id="btnEntradaMas" aria-label="Uno más" style="min-width:3rem;">+</button>
     </div>
     <p id="entradaResultado" style="font-weight:600; margin:0 0 0.9rem;"></p>
-    <label for="entradaCosto">Costo de compra de cada uno (L.) · opcional</label>
-    <input type="number" id="entradaCosto" step="0.01" min="0">
+    <div id="entradaProveedorBox">
+      <label for="entradaProveedor">¿A quién se lo compraste? · opcional</label>
+      <input type="text" id="entradaProveedor" maxlength="80" list="entradaProveedores" autocomplete="off" placeholder="Nombre del proveedor">
+      <datalist id="entradaProveedores"></datalist>
+    </div>
+    <div class="field-row" style="grid-template-columns:1fr 1fr;">
+      <div><label for="entradaCosto">Costo de cada uno (L.)</label><input type="number" id="entradaCosto" step="0.01" min="0" inputmode="decimal"></div>
+      <div><label for="entradaTotal">o total pagado (L.)</label><input type="number" id="entradaTotal" step="0.01" min="0" inputmode="decimal" placeholder="Divide solo"></div>
+    </div>
+    <p id="entradaAvisoCosto" role="status" aria-live="polite" style="margin:0 0 0.9rem; font-weight:600;"></p>
     <label for="entradaNota">Nota · opcional</label>
-    <input type="text" id="entradaNota" maxlength="120" placeholder="Proveedor o número de factura">
+    <input type="text" id="entradaNota" maxlength="120" placeholder="Número de factura">
     <p class="aviso-error" id="entradaError" role="alert" style="color:var(--red); margin:0 0 0.6rem;"></p>
     <div class="modal-actions">
       <button class="btn ghost" id="btnCancelarEntrada">Cancelar</button>
@@ -2823,44 +2991,46 @@
 
 <!-- Declara si esta copia es el taller o «Mi Trabajo». Va primero: app.js lo
      lee al arrancar. Ver build-target.js. -->
-<script src="build-target.js?v=3.16.1"></script>
+<script src="build-target.js?v=3.17.1"></script>
 <!-- Capa de Supabase. Si supabase-config.js no existe o está sin rellenar, los
      cuatro se cargan igual y no hacen nada: la app sigue funcionando entera con
      IndexedDB, como hasta ahora. -->
-<script src="supabase-config.js?v=3.16.1"></script>
-<script src="supabase-client.js?v=3.16.1"></script>
-<script src="auth.js?v=3.16.1"></script>
-<script src="recovery.js?v=3.16.1"></script>
+<script src="supabase-config.js?v=3.17.1"></script>
+<script src="supabase-client.js?v=3.17.1"></script>
+<script src="auth.js?v=3.17.1"></script>
+<script src="recovery.js?v=3.17.1"></script>
 <!-- 3.15 (Bloque 3): día empresarial America/Tegucigalpa (hoy, caja del día, filtros). Antes de app.js. -->
-<script src="fecha-negocio.js?v=3.16.1"></script>
-<script src="finanzas-calc.js?v=3.16.1"></script>
-<script src="mensajes-fijos.js?v=3.16.1"></script>
-<script src="fotos-avance.js?v=3.16.1"></script>
+<script src="fecha-negocio.js?v=3.17.1"></script>
+<script src="finanzas-calc.js?v=3.17.1"></script>
+<script src="mensajes-fijos.js?v=3.17.1"></script>
+<script src="citas-mecanico.js?v=3.17.1"></script>
+<script src="fotos-avance.js?v=3.17.1"></script>
+<script src="fotos-migrar.js?v=3.17.1"></script>
 <!-- Núcleo de sincronización (SYNC-4) + mappers reales (SYNC-5). Apagado por
      defecto (ver sync-engine.js): sin ENTIMOTORS_SYNC.enabled === true, que
      app.js solo pone en true dentro de prepararModoNube() para una sesión de
      Supabase activa, no abren ninguna base ni hacen ninguna petición. -->
-<script src="sync-rest.js?v=3.16.1"></script>
-<script src="sync-db.js?v=3.16.1"></script>
-<script src="sync-engine.js?v=3.16.1"></script>
+<script src="sync-rest.js?v=3.17.1"></script>
+<script src="sync-db.js?v=3.17.1"></script>
+<script src="sync-engine.js?v=3.17.1"></script>
 <!-- 3.15 (Bloque 3): avisos en tiempo real (Supabase Realtime, Broadcast privado). Sin sesión de nube no abre nada. -->
-<script src="sync-realtime.js?v=3.16.1"></script>
-<script src="sync-mappers.js?v=3.16.1"></script>
-<script src="sync-fotos.js?v=3.16.1"></script>
+<script src="sync-realtime.js?v=3.17.1"></script>
+<script src="sync-mappers.js?v=3.17.1"></script>
+<script src="sync-fotos.js?v=3.17.1"></script>
 <!-- SYNC-7B: dinero y stock por RPC en modo nube (antes de app.js: prepararModoNube la arma) -->
-<script src="sync-finanzas.js?v=3.16.1"></script>
+<script src="sync-finanzas.js?v=3.17.1"></script>
 <!-- Autorización con PIN administrativo (SYNC-7, D-7): habla con el api-server, nunca con Supabase
      directo. Va antes de app.js porque prepararModoNube() la inicializa (PinUI.prepararInstancia). -->
-<script src="pin-ui.js?v=3.16.1"></script>
+<script src="pin-ui.js?v=3.17.1"></script>
 <!-- SYNC-10: importador 3.13 → nube (validación, vista previa, paquete atómico) -->
-<script src="import-313.js?v=3.16.1"></script>
+<script src="import-313.js?v=3.17.1"></script>
 <!-- el ?v= debe cambiar cada vez que se toque app.js (junto con CACHE_NAME en
      sw.js) — es la forma más universal de forzar que CUALQUIER navegador
      pida el archivo de nuevo aunque ya tenga guardada una copia vieja en su
      propio caché HTTP, sin depender de que respete el Service Worker. -->
-<script src="app.js?v=3.16.1"></script>
+<script src="app.js?v=3.17.1"></script>
 <!-- Pantalla «Usuarios y equipo»: habla con el api-server, no con IndexedDB.
      Va después de app.js porque solo se invoca al abrir esa vista. -->
-<script src="usuarios.js?v=3.16.1"></script>
+<script src="usuarios.js?v=3.17.1"></script>
 </body>
 </html>

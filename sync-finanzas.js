@@ -46,7 +46,12 @@
       if (!isFinite(precio) || precio < 0) falla("Precio inválido en «" + (it.nombre || "renglón") + "»");
       if (it.inventarioId != null && !it.inventarioUid) falla("El repuesto «" + (it.nombre || "") + "» todavía no tiene identidad en la nube");
       if (!it.inventarioUid && !texto(it.nombre)) falla("Renglón sin nombre");
-      return { item_id: it.itemUid || nuevoUuid(), inventario_id: it.inventarioUid || null, nombre: texto(it.nombre) || "", cantidad: cant, precio: r2(precio) };
+      var r = { item_id: it.itemUid || nuevoUuid(), inventario_id: it.inventarioUid || null, nombre: texto(it.nombre) || "", cantidad: cant, precio: r2(precio) };
+      if (it.tipo) {   // 3.17.1: mano de obra o producto fuera de inventario; sin elegir, el renglón va como siempre
+        if (TIPOS.indexOf(it.tipo) === -1) falla("Tipo de renglón desconocido");
+        r.tipo = it.tipo;
+      }
+      return r;
     });
   }
   var TIPOS = ["mano_obra", "repuesto_inventario", "repuesto_manual"];
@@ -86,6 +91,8 @@
           p_venta_id: uid, p_cliente_id: o.clienteUid || null, p_cliente_nombre: texto(o.clienteNombre),
           p_metodo_pago: metodo, p_efectivo: metodo === "efectivo" ? r2(Number(o.efectivoRecibido) || 0) : null,
           p_items: renglones(o.items, nuevoUuid), p_occurred_at: o.ocurrioEn, p_offline: !!o.offline, p_device: o.deviceId || null,
+          // 3.17: «Cobrar servicio» con mecánico → cuenta en su resumen. null = «Sin mecánico» (la nube la deja a nombre de quien cobra).
+          p_mecanico_id: o.mecanicoUid || null,
         } };
       },
       credito: function (o) {
@@ -118,6 +125,49 @@
           p_tipo: o.tipo, p_categoria: texto(o.categoria), p_monto: monto, p_metodo: texto(o.metodo), p_descripcion: texto(o.descripcion),
           p_occurred_at: o.ocurrioEn, p_device: o.deviceId || null,
         } };
+      },
+      /* 3.17 (Parte B): trabajo rápido del mecánico. Descripción 3–200 letras, precio > 0 (vacío NO es 0), método efectivo|transferencia;
+         la placa vacía viaja como null. Lo registra el mecánico; el dueño o el cajero lo confirma o rechaza en el Taller. */
+      trabajoRapido: function (o) {
+        var uid = o.uid || nuevoUuid();
+        var desc = texto(o.descripcion);
+        if (!desc || desc.length < 3 || desc.length > 200) falla("La descripción debe tener de 3 a 200 letras");
+        var precio = precioValido(o.precio, "trabajo");
+        if (!(precio > 0)) falla("El precio debe ser mayor a cero");
+        var metodo = texto(o.metodoPago);
+        if (metodo !== "efectivo" && metodo !== "transferencia") falla("Elige si te pagaron en efectivo o por transferencia");
+        var placa = texto(o.placa);
+        if (placa && placa.length > 15) falla("La placa admite hasta 15 caracteres");
+        return { rpc: "registrar_trabajo_rapido", meta: { entidad: "trabajos_rapidos", uid: uid, crea: true }, params: {
+          p_id: uid, p_descripcion: desc, p_precio: precio, p_metodo: metodo, p_placa: placa, p_occurred_at: o.ocurrioEn || null, p_device: o.deviceId || null,
+        } };
+      },
+      /* 3.17 (Parte B): el dueño o el cajero decide un trabajo rápido. Sin PIN y por el outbox (p_op lo pone el motor): confirmar crea la
+         venta y su ingreso de caja UNA vez (fechados al confirmar); rechazar no toca la caja y exige motivo. */
+      confirmarTrabajoRapido: function (o) {
+        if (!o.trabajoUid) falla("El trabajo todavía no tiene identidad en la nube");
+        return { rpc: "confirmar_trabajo_rapido", meta: { entidad: "trabajos_rapidos", uid: o.trabajoUid }, params: { p_id: o.trabajoUid, p_device: o.deviceId || null } };
+      },
+      rechazarTrabajoRapido: function (o) {
+        if (!o.trabajoUid) falla("El trabajo todavía no tiene identidad en la nube");
+        return { rpc: "rechazar_trabajo_rapido", meta: { entidad: "trabajos_rapidos", uid: o.trabajoUid }, params: {
+          p_id: o.trabajoUid, p_motivo: motivoValido(o.motivo), p_device: o.deviceId || null,
+        } };
+      },
+      /* 3.17 (Parte B): entrada de mercancía. Suma stock sin motivo ni PIN (admin y cajero) y SÍ puede esperar la señal en la cola:
+         la nube suma la cantidad una sola vez (p_op) y, si el costo cambió, actualiza el costo del producto. */
+      entradaStock: function (o) {
+        if (!o.inventarioUid) falla("El repuesto todavía no tiene identidad en la nube");
+        var cantidad = Number(o.cantidad);
+        if (o.cantidad === null || o.cantidad === undefined || o.cantidad === "" || !isFinite(cantidad) || !(cantidad > 0)) falla("La cantidad debe ser mayor a cero");
+        var costo = null;
+        if (o.costo !== null && o.costo !== undefined && String(o.costo).trim() !== "") {
+          costo = Number(o.costo);
+          if (!isFinite(costo) || costo < 0) falla("El costo no puede ser negativo");
+        }
+        var params = { p_inventario_id: o.inventarioUid, p_cantidad: cantidad, p_costo: costo, p_nota: texto(o.nota), p_occurred_at: o.ocurrioEn, p_device: o.deviceId || null };
+        if (texto(o.proveedor)) params.p_proveedor = texto(o.proveedor);
+        return { rpc: "registrar_entrada_stock", meta: { entidad: "inventario", uid: o.inventarioUid }, params: params };
       },
       /* 3.15 (Bloque 2): cada renglón de la orden lleva su TIPO. El stock NO se decide aquí: el servidor descuenta solo si el
          presupuesto está aprobado (y exactamente la diferencia); pendiente/rechazado no tocan el inventario. */
@@ -209,6 +259,14 @@
           p_orden_id: o.ordenUid, p_motivo: motivoValido(o.motivo), p_devolver_stock: !!o.devolverStock, p_device: o.deviceId || null,
         }, monto: null };
       },
+      /** 3.17.0 · «Corregir orden cobrada»: reabrir_orden deshace el cobro (caja compensada / crédito anulado) y deja la orden entregada sin
+          cobrar, para corregir los renglones y volver a cobrarla. Destructiva: PIN del propietario también para el admin. */
+      reabrirOrden: function (o) {
+        if (!o.ordenUid) falla("La orden todavía no tiene identidad en la nube");
+        return { rpc: "reabrir_orden", registro: o.ordenUid, params: {
+          p_orden_id: o.ordenUid, p_motivo: motivoValido(o.motivo), p_device: o.deviceId || null,
+        }, monto: null };
+      },
     };
   }
 
@@ -280,6 +338,19 @@
     return { ejecutar: ejecutar, descartarRechazo: descartarRechazo, conAutorizacion: conAutorizacion, construir: construir(nuevoUuid) };
   }
 
+  /* 3.17 (Parte B): mecánico de una venta del TPV armada con «Cobrar servicio». Cada renglón de servicio (sin inventario) puede traer
+     {mecanico: {id, nombre}}; los productos del inventario no cuentan. Regla única: la venta va a nombre del mecánico solo si TODOS los
+     servicios del carrito tienen el MISMO; si hay mezcla (otro mecánico o alguno «Sin mecánico») va sin mecánico y `mezcla` lo dice. */
+  function mecanicoDeVenta(lineas) {
+    var servicios = (lineas || []).filter(function (it) { return it && !it.inventarioId && it.tipo !== "repuesto_manual"; });   // un producto no es trabajo de nadie
+    if (!servicios.length) return { mecanico: null, mezcla: false };
+    var ids = {}, n = 0;
+    servicios.forEach(function (it) { var k = (it.mecanico && it.mecanico.id) || ""; if (!(k in ids)) { ids[k] = true; n++; } });
+    var m = servicios[0].mecanico;
+    if (n === 1 && m && m.id) return { mecanico: { id: m.id, nombre: m.nombre || "" }, mezcla: false };
+    return { mecanico: null, mezcla: n > 1 };
+  }
+
   global.SyncFinanzas = { crear: crear, construir: function (o) { return construir(uuidPor(o)); }, r2: r2, SIN_CONEXION_PIN: SIN_CONEXION_PIN,
-    TIPOS_RENGLON: TIPOS, precioValido: precioValido };
+    TIPOS_RENGLON: TIPOS, precioValido: precioValido, mecanicoDeVenta: mecanicoDeVenta };
 })(typeof window !== "undefined" ? window : this);

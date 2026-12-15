@@ -15,7 +15,7 @@
  *
  * ACCIONES_CON_PIN — mismo catálogo que api-server/src/lib/pin.ts y sync-engine.js (ACCIONES_CON_PIN):
  *   ajustar_stock · reversar_venta · registrar_devolucion · reversar_abono ·
- *   reversar_credito · reversar_caja · anular_orden
+ *   reversar_credito · reversar_caja · anular_orden · reabrir_orden
  * 3.15 (Bloque 4) · OWNER-PIN-POLICY: las DESTRUCTIVAS (anular/reversar lo cerrado, eliminar usuario) piden el PIN del
  * propietario TAMBIÉN al administrador; las SENSIBLES (ajustar stock, devolución) solo al cajero (el admin las hace con su sesión).
  * Mismo catálogo que api-server/src/lib/pin.ts y public.sync_accion_destructiva (sync-15d). La autorización queda ligada en el
@@ -41,16 +41,17 @@
     reversar_credito: "creditos",
     reversar_caja: "caja_movimientos",
     anular_orden: "ordenes",
+    reabrir_orden: "ordenes",          // 3.17.0 (Parte B): corregir una orden cobrada (deshace el cobro)
     eliminar_usuario: "perfiles",
     restaurar_respaldo: "respaldos",   // 3.15 (Bloque 5): contrato de la futura restauración en la nube (sin endpoint todavía)
   };
   /* DESTRUCTIVAS: PIN para todos (incluido el admin). El resto de ACCIONES_CON_PIN son SENSIBLES (solo el cajero lo necesita). */
-  var DESTRUCTIVAS = { reversar_venta: true, reversar_abono: true, reversar_credito: true, reversar_caja: true, anular_orden: true, eliminar_usuario: true, restaurar_respaldo: true };
+  var DESTRUCTIVAS = { reversar_venta: true, reversar_abono: true, reversar_credito: true, reversar_caja: true, anular_orden: true, reabrir_orden: true, eliminar_usuario: true, restaurar_respaldo: true };
   /* Qué se está autorizando, en palabras del taller (el modal lo dice antes de pedir el PIN). */
   var DESCRIPCION = {
     ajustar_stock: "Ajustar el stock de un repuesto", registrar_devolucion: "Registrar una devolución", reversar_venta: "Anular una venta ya cobrada",
     reversar_abono: "Revertir un abono", reversar_credito: "Anular un crédito", reversar_caja: "Revertir un movimiento de caja",
-    anular_orden: "Anular una orden cobrada", eliminar_usuario: "Eliminar un usuario (pierde el acceso; su historial se conserva)",
+    anular_orden: "Anular una orden cobrada", reabrir_orden: "Corregir una orden cobrada (se deshace el cobro y se vuelve a cobrar)", eliminar_usuario: "Eliminar un usuario (pierde el acceso; su historial se conserva)",
     restaurar_respaldo: "Restaurar un respaldo en la nube (REEMPLAZA los datos actuales del taller)",
   };
   function esDestructiva(accion) { return DESTRUCTIVAS[accion] === true; }

@@ -1,7 +1,7 @@
 /* ============================================================================
  * ENTIMOTORS OS · sync-db.js  (3.14.0 · SYNC-4)
  * ----------------------------------------------------------------------------
- * Base local de la sincronización: IndexedDB `entimotors_sync` (v1). Es una base
+ * Base local de la sincronización: IndexedDB `entimotors_sync` (v2 desde 3.17.0). Es una base
  * NUEVA e independiente: `entimotors_os_demo` (v6) NO se toca, ni se sube a v7,
  * para que un rollback a 3.13.0 pueda abrirla igual que siempre.
  *
@@ -19,19 +19,21 @@
   "use strict";
 
   var NOMBRE = "entimotors_sync";
-  var VERSION = 1;
+  /* v2 (3.17.0 · Parte B): almacén `trabajos_rapidos`. Una base v1 existente se actualiza SOLO añadiendo lo que le falta (no borra nada).
+     Costo conocido: una 3.16 o anterior (VERSION = 1) ya no puede abrir una base v2 → «base más nueva» (fail closed). */
+  var VERSION = 2;
   // Mismos nombres que la base de siempre (app.js). web_cms usa `key` como llave.
   var ENTIDADES = ["clientes", "motos", "citas", "ordenes", "inventario", "cotizaciones", "categorias_inv",
-    "ventas_rapidas", "caja_movimientos", "creditos", "web_cms", "auditoria"];
+    "ventas_rapidas", "caja_movimientos", "creditos", "web_cms", "auditoria", "trabajos_rapidos"];
   var OTRAS = ["meta", "mapa", "outbox", "cursores", "conflictos", "blobs"];
   /* SYNC-8: la identidad del DISPOSITIVO vive en su propia base, aparte de las cachés. Así es UNA por dispositivo
      (perfil de navegador), la misma para el Taller y para cada caché de mecánico (entimotors_sync_mec_*), no cambia al
      recargar ni al cambiar de usuario, y no forma parte de ningún respaldo (el respaldo es de la base de siempre): ni se
      restaura de un archivo ni se copia a otro equipo (SYNC-9). Otro perfil de navegador = otro almacenamiento = otro id. */
   var NOMBRE_DISPOSITIVO = "entimotors_dispositivo";
-  /* 3.15 (Bloque 3): los mensajes admin → mecánico viven en el almacén `auditoria`, que existe desde v1 y la caché de sync nunca
-     usó (la bitácora local va en la base de siempre). Crear un almacén nuevo exigiría subir a v2, y la 3.14.1 (VERSION = 1) ya
-     no podría abrir una base «más nueva» (VersionError) → caería a modo local: justo el fallo silencioso que este bloque cierra. */
+  /* Los mensajes admin → mecánico (3.15, Bloque 3) viven en el almacén `auditoria`, que existe desde v1 y la caché de sync nunca usó
+     (la bitácora local va en la base de siempre). Siguen ahí porque sus datos ya están en ese almacén: moverlos no aporta nada. La base
+     subió a v2 en 3.17.0 solo para agregar `trabajos_rapidos`. */
   var ALMACEN_MENSAJES = "auditoria";
   var ESPERA_BLOQUEO_MS = 4000;
 
@@ -92,20 +94,23 @@
       var req = idbf.open(nombre, VERSION);
       req.onupgradeneeded = function () {
         var d = req.result;
+        var tiene = function (n) { return !!(d.objectStoreNames && typeof d.objectStoreNames.contains === "function" && d.objectStoreNames.contains(n)); };
         ENTIDADES.forEach(function (e) {
+          if (tiene(e)) return;   // upgrade v1 → v2: solo se agrega lo que falta
           var s = e === "web_cms" ? d.createObjectStore(e, { keyPath: "key" }) : d.createObjectStore(e, { keyPath: "id", autoIncrement: true });
           if (e !== "web_cms") s.createIndex("by_uid", "uid", { unique: true });
         });
-        d.createObjectStore("meta", { keyPath: "k" });
-        var m = d.createObjectStore("mapa", { keyPath: "uid" });
-        m.createIndex("by_local", ["entidad", "local_id"], { unique: true });
-        var q = d.createObjectStore("outbox", { keyPath: "seq", autoIncrement: true });
-        q.createIndex("by_estado", "estado");
-        q.createIndex("by_registro", ["entidad", "uid"]);
-        d.createObjectStore("cursores", { keyPath: "entidad" });
-        d.createObjectStore("conflictos", { keyPath: "id", autoIncrement: true });
-        var b = d.createObjectStore("blobs", { keyPath: "id", autoIncrement: true });
-        b.createIndex("by_registro", ["entidad", "uid"]);
+        // almacenes internos: cada uno por su cuenta (aditivo: un upgrade solo crea lo que falta, nunca toca lo que ya existe)
+        if (!tiene("meta")) d.createObjectStore("meta", { keyPath: "k" });
+        if (!tiene("mapa")) d.createObjectStore("mapa", { keyPath: "uid" }).createIndex("by_local", ["entidad", "local_id"], { unique: true });
+        if (!tiene("outbox")) {
+          var q = d.createObjectStore("outbox", { keyPath: "seq", autoIncrement: true });
+          q.createIndex("by_estado", "estado");
+          q.createIndex("by_registro", ["entidad", "uid"]);
+        }
+        if (!tiene("cursores")) d.createObjectStore("cursores", { keyPath: "entidad" });
+        if (!tiene("conflictos")) d.createObjectStore("conflictos", { keyPath: "id", autoIncrement: true });
+        if (!tiene("blobs")) d.createObjectStore("blobs", { keyPath: "id", autoIncrement: true }).createIndex("by_registro", ["entidad", "uid"]);
       };
       // otra pestaña retiene la base (no ocurre con v1, salvo una versión futura abierta en otra pestaña): no se espera para
       // siempre — se reporta «Bloqueada» y quien llama decide reintentar (abrirSeguro)

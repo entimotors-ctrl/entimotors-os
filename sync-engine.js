@@ -37,7 +37,7 @@
   "use strict";
 
   /* Acciones que exigen el PIN del administrador: SOLO en línea, jamás en la cola. */
-  var ACCIONES_CON_PIN = ["ajustar_stock", "reversar_venta", "registrar_devolucion", "reversar_abono", "reversar_credito", "reversar_caja", "anular_orden"];
+  var ACCIONES_CON_PIN = ["ajustar_stock", "reversar_venta", "registrar_devolucion", "reversar_abono", "reversar_credito", "reversar_caja", "anular_orden", "reabrir_orden"];
   var CLAVES_PROHIBIDAS = /^(pin|pin_nuevo|pin_actual|clave_cuenta|autorizacion_id|p_autorizacion_id|admin_pin)$/i;
 
   /* ---------------- funciones puras (probadas en Node) ---------------- */

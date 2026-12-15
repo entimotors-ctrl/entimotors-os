@@ -188,6 +188,8 @@
           reprogramaciones: r.reprogramaciones || [],
           avisoClienteWA: r.aviso_cliente_wa || null,
           confirmada: !!r.confirmada,
+          // 3.17.1: quién la agendó (sync-17b): una cita con origen «mecanico» se marca «Agendada por …» en el Taller. Solo baja.
+          creadoPorUid: r.created_by || null,
         };
       },
     },
@@ -325,7 +327,7 @@
       select: "*,orden_items(id,inventario_id,tipo,nombre,cantidad,precio,costo_unitario,costo_estimado,cantidad_aplicada,aplicada_legado,creado_en)",
       // 3.15 (Bloque 2): el estado del presupuesto lo decide SOLO el servidor (decidir_presupuesto_orden / convertir / finalizar): nunca sube
       // por el CRUD y una aprobación sin confirmar jamás se pinta como aprobada.
-      soloServidor: ["finalizada", "anulada", "finalizadoEn", "entregadoEn", "presupuestoEstado", "aprobadoEn", "rechazadoEn", "aprobacionVia", "fotosNube"],
+      soloServidor: ["finalizada", "anulada", "finalizadoEn", "entregadoEn", "presupuestoEstado", "aprobadoEn", "rechazadoEn", "aprobacionVia", "fotosNube", "fotosPresupuestoNube", "cobroNube"],
       columnas: ["estado", "falla", "diagnostico", "reparacion_notas", "calidad_checklist",
         "mecanico", "mecanico_id", "origen_trabajo", "km_salida", "garantia_dias"],
       tiempos: [],
@@ -357,10 +359,13 @@
         /* 3.15 (Bloque 8): la EVIDENCIA que suben los mecánicos (rutas de Storage en ordenes.fotos, agregar_foto_orden) llega al Taller en un
            campo APARTE, de solo lectura (no está en `columnas`: nunca sube) y decidido por el servidor. Las fotos propias del Taller
            (`fotos`, en el dispositivo) no se tocan ni se mezclan. Solo rutas: nada en base64 viaja por aquí. */
-        if (r.fotos !== undefined) c.fotosNube = Array.isArray(r.fotos) ? r.fotos.filter(function (x) { return typeof x === "string" && x.length > 0 && !/^data:/i.test(x); }) : [];
+        if (r.fotos !== undefined) c.fotosNube = soloRutas(r.fotos);
+        if (r.fotos_presupuesto !== undefined) c.fotosPresupuestoNube = soloRutas(r.fotos_presupuesto);   // 3.17.1: las del presupuesto, igual
         // SYNC-8: fechas de cobro/entrega (el reporte de producción las usa) solo si la fila las trae
         if (r.finalizado_en !== undefined) c.finalizadoEn = r.finalizado_en ? new Date(r.finalizado_en).getTime() : null;
         if (r.entregado_en !== undefined) c.entregadoEn = r.entregado_en ? new Date(r.entregado_en).getTime() : null;
+        // 3.17.1 (pedido 12): cómo la cobró la NUBE (finalizar_orden). Solo baja: lo elegido en el teléfono sigue en tipoCobro/abonoInicial.
+        if (r.tipo_cobro !== undefined) c.cobroNube = r.tipo_cobro ? { tipo: r.tipo_cobro, metodo: r.metodo_pago || "efectivo", abono: Number(r.abono_inicial) || 0, abonoMetodo: r.abono_metodo || "efectivo" } : null;
         if (r.presupuesto_estado !== undefined) {
           c.presupuestoEstado = r.presupuesto_estado || "pendiente";
           c.aprobadoEn = r.aprobado_en ? new Date(r.aprobado_en).getTime() : null;
@@ -444,13 +449,13 @@
     return {
       uid: it.id, inventarioUid: it.inventario_id || null, inventarioId: null, nombre: it.nombre,
       cantidad: Number(it.cantidad), precio: Number(it.precio),
-      costoUnitario: Number(it.costo_unitario) || 0, costoEstimado: !!it.costo_estimado,
+      costoUnitario: Number(it.costo_unitario) || 0, costoEstimado: !!it.costo_estimado, ...(it.tipo ? { tipo: it.tipo } : {}),
     };
   }
   var financieros = {
     ventas_rapidas: {
       entidad: "ventas_rapidas", tabla: "ventas", store: "ventas_rapidas", soloLectura: true,
-      select: "*,venta_items(id,inventario_id,nombre,cantidad,precio,costo_unitario,costo_estimado)",
+      select: "*,venta_items(id,inventario_id,nombre,cantidad,precio,costo_unitario,costo_estimado,tipo)",
       columnas: [], tiempos: [], fks: [{ local: "clienteId", cloud: "cliente_id", entidad: "clientes" }],
       aCloud: function () { return {}; },
       aLocal: function (r) {
@@ -467,7 +472,7 @@
     },
     creditos: {
       entidad: "creditos", tabla: "creditos", store: "creditos", soloLectura: true,
-      select: "*,credito_items(id,inventario_id,nombre,cantidad,precio,costo_unitario),abonos(id,id_abono,monto,metodo_pago,occurred_at,creado_en,anulado,anulado_en)",
+      select: "*,credito_items(id,inventario_id,nombre,cantidad,precio,costo_unitario,tipo),abonos(id,id_abono,monto,metodo_pago,occurred_at,creado_en,anulado,anulado_en)",
       columnas: [], tiempos: [],
       fks: [{ local: "clienteId", cloud: "cliente_id", entidad: "clientes" }, { local: "ordenId", cloud: "orden_id", entidad: "ordenes" }],
       aCloud: function () { return {}; },
@@ -517,8 +522,7 @@
      enviar_mensaje y se marcan leídos con marcar_mensaje_leido, ambas por el outbox (ver app.js). RLS decide qué baja: el
      destinatario (mecánico activo) o el administrador. La relación con la orden/cita viaja como uid (ordenUid/citaUid) y se
      resuelve al mostrar con el mapa: no se declara como fk para no dejar «pendiente» un mensaje de una orden que ya no es suya.
-     store: el almacén `auditoria` de la caché de sync (creado en v1 y nunca usado por ella): así la base local NO sube de
-     versión y volver a la 3.14.1 no la encuentra «más nueva» (VersionError → modo local). Ver SyncDB.ALMACEN_MENSAJES. */
+     store: el almacén `auditoria` de la caché de sync (creado en v1 y nunca usado por ella), donde ya viven los mensajes. Ver SyncDB.ALMACEN_MENSAJES. */
   var ms2 = function (v) { return v ? new Date(v).getTime() : null; };
   mappers.mensajes = {
     entidad: "mensajes", tabla: "mensajes", store: (global.SyncDB && global.SyncDB.ALMACEN_MENSAJES) || "auditoria", soloLectura: true,
@@ -532,11 +536,13 @@
       };
     },
   };
-  /* 3.15 · BLOQUE 3 · CITAS del mecánico: sus citas abiertas que todavía no son orden (rpc/citas_tecnico_mias). SYNC-2 le cerró la
-     tabla `citas`; al atenderse la cita (se crea la orden) deja de aparecer y el trabajo sigue en la orden: un solo trabajo. */
+  /* 3.15 · BLOQUE 3 · CITAS del mecánico. SYNC-2 le cerró la tabla `citas`; al atenderse la cita (se crea la orden) deja de aparecer y
+     el trabajo sigue en la orden: un solo trabajo.
+     3.17.1: baja la AGENDA DEL TALLER (rpc/citas_agenda_mecanico, sync-17b): citas abiertas de hoy a 30 días de todos los mecánicos, con
+     el teléfono solo en las suyas y en las «sin asignar». Escribe por RPC (agendar/mover/cancelar_cita_mecanico, citas-mecanico.js). */
   if (esMecanico) {
     mappers.citas = {
-      entidad: "citas", tabla: "rpc/citas_tecnico_mias", store: "citas", soloLectura: true, barrer: true,
+      entidad: "citas", tabla: "rpc/citas_agenda_mecanico", store: "citas", soloLectura: true, barrer: true,
       columnas: [], tiempos: [], fks: [],
       aCloud: function () { return {}; },
       aLocal: function (r) {
@@ -544,20 +550,40 @@
           fecha: r.fecha, hora: r.hora, motivo: r.motivo || "", estado: r.estado || null, confirmada: !!r.confirmada,
           mecanico: r.mecanico || "", mecanicoId: r.mecanico_id || null,
           nombreTmp: r.cliente_nombre || "", telefonoTmp: r.cliente_telefono || "", clienteId: null,
+          agendadaPor: r.agendada_por || "", esMia: !!r.es_mia,
         };
       },
     };
   }
+
+  /* 3.17.0 · PARTE B · TRABAJOS RÁPIDOS del mecánico (sync-17a-parte-b.sql). SOLO LECTURA: se registran con la RPC
+     registrar_trabajo_rapido por el outbox y el dueño/cajero los decide con confirmar/rechazar. Se registra para TODA cuenta de nube: RLS
+     decide qué baja (el mecánico, solo los suyos; admin y cajero, todos). Lo que se muestra es el estado propio del trabajo: una venta
+     confirmada que luego se anule no se cruza aquí. */
+  function soloRutas(v) { return Array.isArray(v) ? v.filter(function (x) { return typeof x === "string" && x.length > 0 && !/^data:/i.test(x); }) : []; }
+
+  mappers.trabajos_rapidos = {
+    entidad: "trabajos_rapidos", tabla: "trabajos_rapidos", store: "trabajos_rapidos", soloLectura: true,
+    columnas: [], tiempos: [], fks: [],
+    aCloud: function () { return {}; },
+    aLocal: function (r) {
+      return {
+        mecanicoUid: r.mecanico_id || null, mecanicoNombre: r.mecanico_nombre || "", descripcion: r.descripcion || "", precio: Number(r.precio),
+        metodoPago: r.metodo_pago, placa: r.placa || "", estado: r.estado, ventaUid: r.venta_id || null, decididoEn: ms2(r.decidido_en),
+        rechazoMotivo: r.rechazo_motivo || "", ocurrioEn: ms2(r.occurred_at || r.creado_en), fotoPath: r.foto_path || null,
+      };
+    },
+  };
 
   // "inventario" va DESPUÉS de "categorias_inv" (SYNC-7A): su fk categoriaId se resuelve por el mapa
   // local↔uid, que solo existe una vez que categorias_inv ya se sincronizó (mismo motivo que "ordenes" va
   // después de "clientes"/"motos").
   var orden = ["clientes", "motos", "citas", "categorias_inv", "inventario", "cotizaciones", "ordenes"];
   // SYNC-7B: el dinero va al final — sus llaves foráneas (clientes, ordenes, ventas, créditos) ya están en el mapa.
-  if (!esMecanico) orden = orden.concat(["ventas_rapidas", "creditos", "caja_movimientos", "mensajes"]);
+  if (!esMecanico) orden = orden.concat(["ventas_rapidas", "creditos", "caja_movimientos", "mensajes", "trabajos_rapidos"]);
   // 3.15 (Bloque 3): el mecánico solo descarga lo que PUEDE leer (sus citas, sus órdenes, sus mensajes). Hasta 3.14.1 pedía
   // además clientes/motos/categorías/inventario/cotizaciones: 5 peticiones por ciclo que RLS devolvía siempre vacías.
-  else orden = ["citas", "ordenes", "mensajes"];
+  else orden = ["citas", "ordenes", "mensajes", "trabajos_rapidos"];
 
   global.ENTIMOTORS_SYNC_MAPPERS = mappers;
   global.ENTIMOTORS_SYNC_ORDEN = orden;
