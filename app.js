@@ -537,10 +537,10 @@ function modoNubeActivo(store) {
 /* D-4 (SYNC-7A): "inventario" y "categorias_inv" son solo del administrador en modo nube (mapper.puedeEscribir,
    ver sync-mappers.js) — un único lugar de donde leer la regla, para no repetir el rol en cada botón. Sin
    sesión de nube (modoNubeActivo === false) no aplica: el Taller local sigue exactamente igual que antes. */
-function puedeEscribirEntidadNube(store) {
+function puedeEscribirEntidadNube(store, op) {
   const m = window.ENTIMOTORS_SYNC_MAPPERS && window.ENTIMOTORS_SYNC_MAPPERS[store];
   if (!m || typeof m.puedeEscribir !== "function") return true;
-  return m.puedeEscribir(currentUser && currentUser.rol);
+  return m.puedeEscribir(currentUser && currentUser.rol, op || "editar");
 }
 
 function idbGetAll(store) {
@@ -726,8 +726,8 @@ const DB = {
     exigirAlmacen(store);
     if (modoNubeActivo(store) && ENTIDADES_FINANCIERAS.includes(store)) throw new Error("FINANCIERO_SOLO_RPC: " + store + " solo se registra por su operación");
     if (modoNubeActivo(store)) {
-      // D-4 (SYNC-7A): solo el administrador edita el maestro de inventario/categorías en modo nube.
-      if (!puedeEscribirEntidadNube(store)) {
+      // D-4 (SYNC-7A) + 3.17.2 (sync-17e): quién crea/edita el maestro de inventario/categorías en modo nube.
+      if (!puedeEscribirEntidadNube(store, value && value.id != null ? "editar" : "crear")) {
         bloquear(store === "inventario" ? "Solo el administrador edita el inventario" : "Solo el administrador edita las categorías");
         throw new Error("SIN_PERMISO_" + store);
       }
@@ -739,8 +739,8 @@ const DB = {
     exigirAlmacen(store);
     if (modoNubeActivo(store) && ENTIDADES_FINANCIERAS.includes(store)) throw new Error("FINANCIERO_SOLO_RPC: el dinero no se borra, se revierte");
     if (modoNubeActivo(store)) {
-      if (!puedeEscribirEntidadNube(store)) {
-        bloquear(store === "inventario" ? "Solo el administrador edita el inventario" : "Solo el administrador edita las categorías");
+      if (!puedeEscribirEntidadNube(store, "borrar")) {
+        bloquear(store === "inventario" ? "Solo el administrador borra productos" : "Solo el administrador borra categorías");
         throw new Error("SIN_PERMISO_" + store);
       }
       /* SYNC-6 sección 15: borrar una orden con seguridad (revertir stock si algo salió, RPC transaccional
@@ -3327,6 +3327,7 @@ async function renderMiTrabajo() {
   await renderMensajesMiTrabajo();
   await pintarBadgeMensajes();
 
+  await renderMiRendimiento();
   await renderTrabajosRapidos();
 
   await renderCitasMecanico(citas, nombreCliente, telCliente);
@@ -3412,6 +3413,64 @@ async function renderTrabajosRapidos(sinPull) {
     renderTrabajosRapidos(); programarChipNube();
   }));
 }
+/* 3.17.2 (pedido 17) · MI RENDIMIENTO. El mecánico ve lo que hizo (Hoy / Semana / Mes): la mano de obra de sus órdenes cerradas, sus
+   trabajos rápidos y lo que la caja cobró a su nombre, renglón por renglón con cantidad y precio. SOLO LECTURA: la nube decide qué es
+   suyo (mi_rendimiento, sync-17d: por su sesión, nunca por un id que mande el teléfono) y aquí no hay ningún botón que cambie nada.
+   Sin red se muestra lo último que se trajo, con su hora. */
+let periodoRendimiento = "hoy", rendimientoTurno = 0;
+function rangoRendimiento(periodo) {
+  const hoy = FechaNegocio.hoy();
+  return { desde: periodo === "semana" ? FechaNegocio.sumarDias(hoy, -6) : periodo === "mes" ? FechaNegocio.inicioMes() : hoy, hasta: hoy };
+}
+async function renderMiRendimiento() {
+  const caja = document.getElementById("miRendimientoBox");
+  if (!caja) return;
+  caja.style.display = esMecanicoCuenta() && syncBd ? "" : "none";
+  if (caja.style.display === "none") return;
+  document.querySelectorAll("#miRendimientoPeriodo [data-periodo-rend]").forEach((b) => b.classList.toggle("active", b.dataset.periodoRend === periodoRendimiento));
+  const cont = document.getElementById("miRendimiento"), periodo = periodoRendimiento, turno = ++rendimientoTurno;
+  const { desde, hasta } = rangoRendimiento(periodo);
+  const clave = `mi_rendimiento:${currentUser.perfilId}:${periodo}`;
+  let filas = null, guardado = null, aviso = "";
+  if (isOnline() && syncRest) {
+    let r;
+    try { r = await syncRest.rpc("mi_rendimiento", { p_desde: desde, p_hasta: hasta }, { timeout: 15000 }); } catch (e) { r = { ok: false, clase: "red" }; }
+    if (turno !== rendimientoTurno) return;   // otro período se pidió mientras tanto
+    if (r.ok && Array.isArray(r.datos)) { filas = r.datos; try { await syncBd.meta.set(clave, { desde, hasta, filas, en: Date.now() }); } catch (e) { /* sin caché */ } }
+    else aviso = r.clase === "red" ? "" : "No se pudo traer tu rendimiento ahora: " + (r.mensaje || "error de la nube");
+  }
+  if (!filas) {
+    try { guardado = await syncBd.meta.get(clave); } catch (e) { guardado = null; }
+    if (turno !== rendimientoTurno) return;
+    if (guardado && guardado.desde === desde) { filas = guardado.filas; aviso = aviso || `Sin conexión: lo de las ${FechaNegocio.hora ? FechaNegocio.hora(guardado.en) : new Date(guardado.en).toLocaleTimeString("es-HN", { hour: "2-digit", minute: "2-digit" })}`; }
+  }
+  if (!filas) { cont.innerHTML = `<div class="card"><p style="color:var(--text-muted); margin:0;" data-rend-aviso>${esc(aviso || "Tu rendimiento se ve con conexión")}</p></div>`; return; }
+  const total = filas.reduce((s, f) => s + Number(f.monto || 0), 0);
+  const porConfirmar = filas.filter((f) => f.estado === "por_confirmar").reduce((s, f) => s + Number(f.monto || 0), 0);
+  const etiqueta = { hoy: "Hoy", semana: "Últimos 7 días", mes: "Este mes" }[periodo];
+  const origen = (f) => f.origen === "orden" ? `Orden${f.placa ? " · " + esc(f.placa) : ""}` : f.origen === "trabajo_rapido" ? `Trabajo rápido${f.placa ? " · " + esc(f.placa) : ""}` : "Cobrado en caja";
+  const verDia = periodo !== "hoy";
+  cont.innerHTML = `
+    <div class="widget-grid" style="margin-bottom:0.6rem;" data-rend-resumen>
+      <div class="widget-card tint-red"><span class="eyebrow">${etiqueta}</span><span class="big" data-rend-total>${esc(lempirasCorto(total))}</span><span class="sub" data-rend-cantidad>${filas.length} trabajo${filas.length === 1 ? "" : "s"}</span></div>
+      <div class="widget-card tint-green"><span class="eyebrow">Recibido</span><span class="big">${esc(lempirasCorto(total - porConfirmar))}</span><span class="sub">Órdenes cobradas y trabajos confirmados</span></div>
+      ${porConfirmar ? `<div class="widget-card tint-amber"><span class="eyebrow">Por confirmar</span><span class="big">${esc(lempirasCorto(porConfirmar))}</span><span class="sub">Trabajos rápidos que el dueño aún no confirma</span></div>` : ""}
+    </div>
+    ${aviso ? `<p class="hint" style="margin:0 0 0.5rem;" data-rend-aviso>${esc(aviso)}</p>` : ""}
+    ${filas.length ? filas.map((f) => {
+      const cant = Number(f.cantidad) || 0;
+      return `<div class="card" style="margin-bottom:0.5rem;" data-rend-fila>
+        <div style="display:flex; justify-content:space-between; gap:0.6rem; align-items:baseline;"><span><b>${esc(f.descripcion)}</b>${cant !== 1 ? ` × ${esc(cant)}` : ""}</span><b style="white-space:nowrap;">${esc(lempirasCorto(f.monto))}</b></div>
+        <div class="meta">${origen(f)}${verDia ? " · " + esc(FechaNegocio.dia(FechaNegocio.diaDe(f.fecha), { day: "2-digit", month: "short" })) : ""}${f.estado === "por_confirmar" ? ` · <span class="mant-badge soon">Por confirmar</span>` : ""}${cant !== 1 ? ` · ${esc(lempirasCorto(f.precio))} c/u` : ""}</div>
+      </div>`;
+    }).join("") : `<div class="card"><p style="color:var(--text-muted); margin:0;">Todavía no hay trabajos en este período.</p></div>`}
+    <p class="hint" style="margin:0.3rem 0 0;">Solo para ver. Lo que no esté aquí o esté mal, díselo al dueño.</p>`;
+}
+document.querySelectorAll("#miRendimientoPeriodo [data-periodo-rend]").forEach((b) => b.addEventListener("click", () => {
+  periodoRendimiento = b.dataset.periodoRend;
+  renderMiRendimiento();
+}));
+
 /* 3.17.1 · CITAS DEL MECÁNICO (cambio 4). Con cuenta de nube el mecánico ve «Mis citas» o la «Agenda del taller» (hoy a 30 días, de
    todos; el teléfono solo en las suyas y en las sin asignar: lo decide el servidor) y agenda, mueve o cancela las suyas. Todo va por la
    cola (citas-mecanico.js → agendar/mover/cancelar_cita_mecanico): sin señal queda «pendiente de envío». Lo pendiente o rechazado se lee
@@ -3636,6 +3695,7 @@ if (btnGuardarTrabajoRapido) alHacerClicUnaVez(btnGuardarTrabajoRapido, async ()
     toast(isOnline() ? "Trabajo anotado: espera la confirmación del dueño" : "Sin conexión: el trabajo queda pendiente y se envía solo al volver la red");
   } catch (e) { error.textContent = "No se pudo guardar el trabajo: " + (e.message || e); return; }
   await renderTrabajosRapidos();
+  renderMiRendimiento();   // 3.17.2: el trabajo nuevo suma «por confirmar» en cuanto la nube lo tiene
 });
 
 function etiquetaEtapa(key) {
@@ -3803,22 +3863,25 @@ async function renderFinanzasCharts(datos) {
   // el registro de caja ya no distingue una vez que el dinero entra como un solo monto.
   // 3.15 (Bloque 5): FACTURADO (no «ganancias»): órdenes CERRADAS (contado o crédito) y no anuladas. Antes contaba toda orden
   // entregada, aunque no se hubiera cobrado ni quedado a crédito, y también las anuladas.
-  const totalTaller = ordenes
-    .filter(o => o.finalizada && !o.anulada)
-    .reduce((s, o) => s + (o.items || []).reduce((ss, it) => ss + it.cantidad * it.precio, 0), 0);
-  let totalRepuestos = 0, totalTrabajoRapido = 0;
+  // 3.17.2 (pedido 24): de la orden, al «Taller» solo la mano de obra; sus repuestos suman en «Repuestos», como en Rendimiento
+  let totalTaller = 0, totalRepuestos = 0, totalTrabajoRapido = 0;
+  ordenes.filter(o => o.finalizada && !o.anulada).forEach(o => (o.items || []).forEach(it => {
+    const sub = it.cantidad * it.precio;
+    if (FinanzasCalc.ladoRenglonVenta(it) === "negocio") totalRepuestos += sub; else totalTaller += sub;
+  }));
   // los créditos que nacen de una orden de taller ya están contados arriba en
   // "Taller" — incluirlos aquí otra vez inflaría las ganancias al doble.
   const creditosNoTaller = creditos.filter(c => c.origen !== "orden");
   [...ventas, ...creditosNoTaller].forEach(v => (v.items || []).forEach(it => {
     const sub = it.cantidad * it.precio;
-    if (it.inventarioId) totalRepuestos += sub; else totalTrabajoRapido += sub;
+    // 3.17.2 (pedido 19): misma regla que Rendimiento; antes el repuesto comprado fuera (sin producto) caía en «Trabajo rápido»
+    if (FinanzasCalc.ladoRenglonVenta(it) === "negocio") totalRepuestos += sub; else totalTrabajoRapido += sub;   // sin tipo ni producto: como antes
   }));
   chartInstances.origenIngresos?.destroy();
   chartInstances.origenIngresos = new Chart(document.getElementById("chartOrigenIngresos"), {
     type: "doughnut",
     data: {
-      labels: [`Taller (${money(totalTaller)})`, `Venta de repuestos (${money(totalRepuestos)})`, `Trabajo rápido (${money(totalTrabajoRapido)})`],
+      labels: [`Mano de obra del taller (${money(totalTaller)})`, `Repuestos (${money(totalRepuestos)})`, `Mano de obra y trabajo rápido en mostrador (${money(totalTrabajoRapido)})`],
       datasets: [{ data: [totalTaller, totalRepuestos, totalTrabajoRapido], backgroundColor: ["#ef4444", "#f5a524", "#34d399"] }],
     },
     options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: "bottom", labels: { boxWidth: 12, font: { size: 11 } } } } },
@@ -7575,12 +7638,15 @@ document.getElementById("btnEditarRepuesto").addEventListener("click", async () 
   const r = await DB.get("inventario", repDetalleActualId);
   if (!r) return;
   repuestoEditId = r.id;
+  document.getElementById("repuestoTitulo").textContent = "Editar repuesto";
   document.getElementById("repuestoNombre").value = r.nombre || "";
   document.getElementById("repuestoModelo").value = r.modelo || "";
   document.getElementById("repuestoCantidad").value = r.cantidad || 0;
   marcarCantidadEditable(!finanzasNube());
   document.getElementById("repuestoPrecio").value = r.precio || 0;
   document.getElementById("repuestoCosto").value = r.costoCompra || 0;
+  // 3.17.2 (pedido 23, opción A): el cajero crea productos, pero el precio y el costo de uno que ya existe son del administrador
+  marcarPrecioEditable(esAdmin() || !finanzasNube());
   document.getElementById("repuestoStockMinimo").value = r.stockMinimo ?? 3;
   document.getElementById("repuestoCodigoBarras").value = r.codigoBarras || "";
   document.getElementById("repuestoPublicarWeb").checked = !!r.publicarEnWeb;
@@ -7596,11 +7662,18 @@ function marcarCantidadEditable(si) {
   document.getElementById("repuestoCantidad").readOnly = !si;
   document.getElementById("repuestoCantidadNota").style.display = si ? "none" : "";
 }
+function marcarPrecioEditable(si) {
+  document.getElementById("repuestoPrecio").readOnly = !si;
+  document.getElementById("repuestoCosto").readOnly = !si;
+  document.getElementById("repuestoPrecioNota").style.display = si ? "none" : "";
+}
 document.getElementById("btnNuevoRepuesto").addEventListener("click", async () => {
   repuestoEditId = null;
+  document.getElementById("repuestoTitulo").textContent = "Nuevo repuesto";
   ["repuestoNombre", "repuestoModelo", "repuestoPrecio", "repuestoCodigoBarras"].forEach(id => document.getElementById(id).value = "");
   document.getElementById("repuestoCantidad").value = 1;
   marcarCantidadEditable(true);
+  marcarPrecioEditable(true);
   document.getElementById("repuestoCosto").value = 0;
   document.getElementById("repuestoStockMinimo").value = 3;
   document.getElementById("repuestoPublicarWeb").checked = false;
@@ -7669,6 +7742,11 @@ alHacerClicUnaVez(document.getElementById("btnGuardarRepuesto"), async () => {
     previoNube = await DB.get("inventario", repuestoEditId);
     if (previoNube && Number(previoNube.cantidad) !== cantidad) conteoNuevo = cantidad;
     registro.cantidad = previoNube ? previoNube.cantidad : cantidad;
+    // 3.17.2 (sync-17e): la nube rechaza que el cajero cambie precio o costo; se guarda lo que ya tenía
+    if (previoNube && !esAdmin()) {
+      registro.precio = registro.precioVenta = previoNube.precio;
+      registro.costoCompra = previoNube.costoCompra;
+    }
   }
   await DB.save("inventario", registro);
   if (conteoNuevo !== null) {
@@ -8270,10 +8348,15 @@ function motivoNoBorrable(m) {
    negocio" en renderFinanzasCharts):
 
    TALLER  = órdenes FINALIZADAS (cobradas) con origenTrabajo "taller" (o sin
-             el campo — todo registro anterior a esta versión es taller).
+             el campo — todo registro anterior a esta versión es taller): desde 3.17.2
+             (pedido 24) SOLO su mano de obra (y lo viejo sin tipo ni producto); sus
+             repuestos van a NEGOCIO.
+             + 3.17.2: la mano de obra y el trabajo rápido cobrados en venta rápida o
+               en crédito de mostrador (FinanzasCalc.ladoRenglonVenta).
    NEGOCIO = órdenes finalizadas con origenTrabajo "negocio"
-             + ventas_rapidas (el TPV siempre ha sido negocio, no necesita campo)
-             + créditos que NO nacieron de una orden (origen !== "orden": los
+             + 3.17.2 (pedido 24): los REPUESTOS de las órdenes de taller
+             + los REPUESTOS de ventas_rapidas (antes iba la venta entera)
+             + los repuestos de créditos que NO nacieron de una orden (origen !== "orden": los
                que sí nacieron de una orden ya están contados arriba, en Taller
                o Negocio según corresponda — sumarlos aquí otra vez los duplicaría).
 
@@ -8289,7 +8372,8 @@ async function calcularProduccion(desde, hasta, datos) {
     : await Promise.all([DB.getAll("ordenes"), DB.getAll("ventas_rapidas"), DB.getAll("creditos")]);
   const ordenes = ordenesTodas.filter(o => !o.anulada), ventas = ventasTodas.filter(v => !v.anulada), creditos = creditosTodos.filter(c => !c.anulado);
   const enRango = (iso) => FechaNegocio.enRango(iso, desde, hasta);   // 3.15: día empresarial de Honduras
-  const totalItems = (x) => (x.items || []).reduce((s, it) => s + it.cantidad * it.precio, 0);
+  const monto = (it) => (Number(it.cantidad) || 0) * (Number(it.precio) || 0);
+  const totalItems = (x) => (x.items || []).reduce((s, it) => s + monto(it), 0);
   // se agrupa por identidadMecanico(): por uuid cuando lo hay, y si no por
   // nombre. Así dos tocayos con cuenta propia dejan de sumar en la misma fila,
   // y los registros viejos (sin uuid) siguen contando como siempre.
@@ -8298,23 +8382,22 @@ async function calcularProduccion(desde, hasta, datos) {
   const ordenesTaller = finalizadasEnRango.filter(o => origenTrabajoDe(o) === "taller");
   const ordenesNegocio = finalizadasEnRango.filter(o => origenTrabajoDe(o) === "negocio");
 
-  const taller = ordenesTaller.reduce((s, o) => s + totalItems(o), 0);
+  // 3.17.2 (pedido 24): de una orden de taller, al Taller solo la mano de obra; sus repuestos (del inventario o de fuera) al Negocio.
+  // Un renglón viejo sin tipo y sin producto sigue en Taller: es trabajo de la orden (no se adivina que fuera un repuesto).
+  const repuestosOrdenes = [];
+  let tallerOrdenes = 0, negocioRepuestosOrdenes = 0;
+  ordenesTaller.forEach(o => {
+    const rep = (o.items || []).filter(it => FinanzasCalc.ladoRenglonVenta(it) === "negocio");
+    const totRep = rep.reduce((s, it) => s + monto(it), 0);
+    tallerOrdenes += totalItems(o) - totRep;
+    if (rep.length) { repuestosOrdenes.push({ o, items: rep, total: totRep }); negocioRepuestosOrdenes += totRep; }
+  });
   const negocioOrdenes = ordenesNegocio.reduce((s, o) => s + totalItems(o), 0);
 
-  const ventasRango = ventas.filter(v => enRango(v.fechaISO));
-  const creditosNoOrden = creditos.filter(c => c.origen !== "orden" && enRango(c.fechaISO));
-  const negocioVentas = ventasRango.reduce((s, v) => s + totalItems(v), 0) + creditosNoOrden.reduce((s, c) => s + totalItems(c), 0);
-
-  const negocio = negocioOrdenes + negocioVentas;
-  const total = taller + negocio;
-
-  // por mecánico: SOLO trabajo de taller — el negocio nunca se atribuye a un
-  // mecánico, aunque ventas_rapidas tenga su propio campo "mecanico" (quien
-  // hizo la venta en el TPV, no producción de taller — así lo pidió el cliente).
   const porMecanico = {};
   const asegurar = (o) => {
     const { id, nombre, clave } = identidadMecanico(o);
-    if (!porMecanico[clave]) porMecanico[clave] = { mecanicoId: id, nombre: nombre || "(sin asignar)", pendientes: 0, completados: 0, producido: 0, manoObra: 0, repuestos: 0, sinClasificar: 0, ordenes: [] };
+    if (!porMecanico[clave]) porMecanico[clave] = { mecanicoId: id, nombre: nombre || "(sin asignar)", pendientes: 0, completados: 0, producido: 0, manoObra: 0, repuestos: 0, sinClasificar: 0, ordenes: [], sueltos: [] };
     // si una orden del mismo uuid trae un nombre más reciente, se prefiere ese:
     // la etiqueta que se enseña es siempre humana, nunca el uuid
     else if (id && nombre) porMecanico[clave].nombre = nombre;
@@ -8329,8 +8412,42 @@ async function calcularProduccion(desde, hasta, datos) {
   // "pendientes" es una foto del estado ACTUAL, no depende del rango de fechas
   ordenes.filter(o => origenTrabajoDe(o) === "taller" && !o.finalizada).forEach(o => { asegurar(o).pendientes++; });
 
+  /* 3.17.2 (pedidos 19 y 21): la venta rápida y el crédito de mostrador ya no van ENTEROS a «Negocio». Cada renglón cae de su lado
+     (FinanzasCalc.ladoRenglonVenta): la mano de obra y el trabajo rápido al TALLER, el repuesto al NEGOCIO. Lo del taller cuenta para
+     el mecánico SOLO si la venta está a nombre de un mecánico (trabajo rápido confirmado o «Cobrar servicio» con mecánico): sin
+     mecánico la nube la deja a nombre de quien cobró, y eso no es trabajo de nadie. */
+  const trabajos = datos?.trabajosRapidos || await trabajosRapidosLocales();
+  const ventaDeTrabajo = new Map(trabajos.filter(t => t.ventaUid).map(t => [t.ventaUid, t]));
+  const mecanicos = new Set([...ordenesTodas.map(o => o.mecanicoId), ...trabajos.map(t => t.mecanicoUid)].filter(Boolean));
+  try { ((await syncBd?.meta.get("mecanicos_mensajes")) || []).forEach(p => { if (p && p.id) mecanicos.add(p.id); }); } catch (e) { /* sin lista guardada */ }
+  const ventasTaller = [], ventasNegocio = [];
+  let tallerVentas = 0, negocioVentas = 0;
+  const repartir = (x, origen) => {
+    const trabajo = origen === "venta" ? ventaDeTrabajo.get(x.uid) : null;
+    const deMecanico = !!(x.mecanicoId && mecanicos.has(x.mecanicoId));
+    // un renglón sin tipo ni producto es trabajo SOLO si la venta es de un mecánico o de un trabajo rápido; si no, sigue en Negocio
+    const esTrabajo = deMecanico || !!trabajo;
+    const t = [], n = [];
+    (x.items || []).forEach(it => { const l = FinanzasCalc.ladoRenglonVenta(it); ((l === "taller" || (l === null && esTrabajo)) ? t : n).push(it); });
+    const st = t.reduce((s, it) => s + monto(it), 0), sn = n.reduce((s, it) => s + monto(it), 0);
+    tallerVentas += st; negocioVentas += sn;
+    if (t.length) ventasTaller.push({ x, origen, items: t, total: st, trabajo, mecanico: deMecanico ? (x.mecanico || trabajo?.mecanicoNombre || "Mecánico") : "" });
+    if (n.length) ventasNegocio.push({ x, origen, items: n, total: sn });
+    if (t.length && deMecanico) {
+      const e = asegurar({ mecanicoId: x.mecanicoId, mecanico: x.mecanico || trabajo?.mecanicoNombre || "" });
+      e.completados++; e.producido += st; e.manoObra += st;
+      e.sueltos.push(...t.map(it => ({ ...it, cuando: x.fechaISO, trabajoRapido: !!trabajo })));
+    }
+  };
+  ventas.filter(v => enRango(v.fechaISO)).forEach(v => repartir(v, "venta"));
+  creditos.filter(c => c.origen !== "orden" && enRango(c.fechaISO)).forEach(c => repartir(c, "credito"));
+
+  const taller = tallerOrdenes + tallerVentas;
+  const negocio = negocioOrdenes + negocioRepuestosOrdenes + negocioVentas;
+  const total = taller + negocio;
   return {
-    taller, negocio, negocioOrdenes, negocioVentas, total,
+    taller, negocio, tallerOrdenes, tallerVentas, negocioOrdenes, negocioRepuestosOrdenes, negocioVentas, total,
+    detalle: { ordenesTaller, ordenesNegocio, repuestosOrdenes, ventasTaller, ventasNegocio },
     porMecanico: Object.values(porMecanico).map(v => ({
       ...v, promedio: v.completados ? v.producido / v.completados : 0,
     })).sort((a, b) => b.producido - a.producido),
@@ -8339,7 +8456,7 @@ async function calcularProduccion(desde, hasta, datos) {
 
 /* «¿Qué hizo exactamente?»: cada orden cobrada en el rango con su mano de obra y sus repuestos, y aparte los trabajos sin orden. */
 async function abrirTrabajoMecanico(m, desde, hasta) {
-  const [motos, clientes, ventas] = await Promise.all([DB.getAll("motos"), DB.getAll("clientes"), DB.getAll("ventas_rapidas")]);
+  const [motos, clientes] = await Promise.all([DB.getAll("motos"), DB.getAll("clientes")]);
   const motoPorId = indicePor(motos), clientePorId = indicePor(clientes);
   const dia = (d) => FechaNegocio.dia(d, { day: "2-digit", month: "short" });
   document.getElementById("mecTrabajoNombre").textContent = m.nombre;
@@ -8348,19 +8465,21 @@ async function abrirTrabajoMecanico(m, desde, hasta) {
   const bloque = (titulo, items) => items.length ? `<div class="meta" style="margin-top:0.4rem;">${titulo}</div><ul style="margin:0; padding-left:1.1rem;">${items.map(renglon).join("")}</ul>` : "";
   const ordenes = m.ordenes.slice().sort((a, b) => (b.o.finalizadoEn || 0) - (a.o.finalizadoEn || 0)).map(({ o, d }) => {
     const moto = motoPorId.get(o.motoId), de = (t) => (o.items || []).filter((it) => t.includes(tipoRenglon(it)));
-    return `<div class="card" style="margin-bottom:0.6rem;" data-mec-orden="${o.id}">
+    return `<div class="card" style="margin-bottom:0.6rem; cursor:pointer;" data-mec-orden="${o.id}" title="Abrir la orden">
       <div style="display:flex; justify-content:space-between; gap:0.6rem;"><b>Orden #${o.id} · ${esc(moto ? `${moto.marca || ""} ${moto.modelo || ""}`.trim() : "Moto")}</b><b style="white-space:nowrap;">${money(d.total)}</b></div>
       <div class="meta">${esc(clientePorId.get(o.clienteId)?.nombre || "")} · ${FechaNegocio.fecha(o.finalizadoEn)}</div>
       ${bloque(`Mano de obra · ${money(d.manoObra)}`, de(["mano_obra"]))}${bloque(`Repuestos · ${money(d.repuestos)}`, de(["repuesto_inventario", "repuesto_manual"]))}${bloque(`Sin clasificar · ${money(d.sinClasificar)}`, de([null]))}
     </div>`;
   }).join("");
-  const sueltos = m.mecanicoId ? ventas.filter((v) => !v.anulada && v.mecanicoId === m.mecanicoId && FechaNegocio.enRango(v.fechaISO, desde, hasta))
-    .flatMap((v) => (v.items || []).filter((it) => !it.inventarioId && it.tipo !== "repuesto_manual").map((it) => ({ ...it, cuando: v.fechaISO }))) : [];
+  // 3.17.2 (pedido 19): lo cobrado en venta rápida a su nombre (trabajo rápido o «Cobrar servicio») ya SUMA en su mano de obra
+  const sueltos = m.sueltos || [];
   const totalSueltos = sueltos.reduce((s, it) => s + it.cantidad * it.precio, 0);
+  const totalOrdenesMO = m.manoObra - totalSueltos;
   document.getElementById("mecTrabajoLista").innerHTML = `
     <p style="margin:0 0 0.7rem;">Mano de obra <b>${money(m.manoObra)}</b> · Repuestos <b>${money(m.repuestos)}</b>${m.sinClasificar ? ` · Sin clasificar <b>${money(m.sinClasificar)}</b>` : ""}</p>
-    ${ordenes || `<p class="hint">Sin órdenes cobradas en estas fechas.</p>`}
-    ${sueltos.length ? `<div class="card" data-mec-sueltos><b>Trabajos sin orden · ${money(totalSueltos)}</b><div class="meta">Cobrados en venta rápida; no están sumados arriba.</div>${bloque("", sueltos)}</div>` : ""}`;
+    ${ordenes || (sueltos.length ? "" : `<p class="hint">Sin órdenes cobradas en estas fechas.</p>`)}
+    ${sueltos.length ? `<div class="card" data-mec-sueltos><b>Trabajos sin orden · ${money(totalSueltos)}</b><div class="meta">Cobrados en venta rápida (trabajos rápidos y «Cobrar servicio»); ya están sumados en su mano de obra${m.ordenes.length ? ` (órdenes: ${money(totalOrdenesMO)})` : ""}.</div>${bloque("", sueltos)}</div>` : ""}`;
+  enlazarOrdenesDetalle("mecTrabajoLista");
   document.getElementById("modalMecanicoTrabajo").classList.add("active");
 }
 document.getElementById("btnCerrarMecTrabajo").addEventListener("click", () => document.getElementById("modalMecanicoTrabajo").classList.remove("active"));
@@ -8368,8 +8487,8 @@ document.getElementById("btnCerrarMecTrabajo").addEventListener("click", () => d
 async function renderRendimiento(desde, hasta, datos) {
   const r = await calcularProduccion(desde, hasta, datos);
   document.getElementById("rendimientoResumen").innerHTML = `
-    <div class="widget-card tint-red"><span class="eyebrow">Taller</span><span class="big">${money(r.taller)}</span><span class="sub">Órdenes de taller cerradas en el rango (contado o crédito: es lo facturado, no lo cobrado)</span></div>
-    <div class="widget-card tint-amber"><span class="eyebrow">Negocio</span><span class="big">${money(r.negocio)}</span><span class="sub">Ventas rápidas + órdenes marcadas "negocio"</span></div>
+    <button type="button" class="widget-card tint-red area-tocable" data-area="taller" aria-label="Ver la lista de lo que suma Taller"><span class="eyebrow">Taller ›</span><span class="big">${money(r.taller)}</span><span class="sub">Mano de obra de las órdenes de taller cerradas + mano de obra y trabajos rápidos cobrados en venta rápida · toca para ver la lista</span></button>
+    <button type="button" class="widget-card tint-amber area-tocable" data-area="negocio" aria-label="Ver la lista de lo que suma Negocio"><span class="eyebrow">Negocio ›</span><span class="big">${money(r.negocio)}</span><span class="sub">Repuestos de las órdenes de taller + repuestos vendidos en venta rápida + órdenes marcadas "negocio" · toca para ver la lista</span></button>
     <div class="widget-card tint-green"><span class="eyebrow">Total</span><span class="big">${money(r.total)}</span><span class="sub">Taller + Negocio, sin duplicar</span></div>
   `;
   const body = document.getElementById("rendimientoBody");
@@ -8386,6 +8505,70 @@ async function renderRendimiento(desde, hasta, datos) {
       <td class="num">${money(m.promedio)}</td>
     </tr>`).join("");
   body.querySelectorAll("[data-mec-trabajo]").forEach((tr) => tr.addEventListener("click", () => abrirTrabajoMecanico(r.porMecanico[Number(tr.dataset.mecTrabajo)], desde, hasta)));
+  document.querySelectorAll("#rendimientoResumen [data-area]").forEach((b) => b.addEventListener("click", () => abrirDetalleArea(b.dataset.area, r, desde, hasta)));
+}
+
+/* 3.17.2 (pedido 20): tocar «Taller» o «Negocio» abre la lista de TODO lo que suma ese cuadro en las fechas elegidas, para no tener
+   que abrir orden por orden ni sumar con la calculadora. La lista sale del MISMO cálculo que el cuadro (calcularProduccion): su suma
+   es siempre el número del cuadro. Tocar una orden la abre. */
+async function abrirDetalleArea(area, r, desde, hasta) {
+  const [motos, clientes] = await Promise.all([DB.getAll("motos"), DB.getAll("clientes")]);
+  const motoPorId = indicePor(motos), clientePorId = indicePor(clientes);
+  const dia = (d) => FechaNegocio.dia(d, { day: "2-digit", month: "short" });
+  const renglon = (it) => `<li>${esc(it.nombre)}${Number(it.cantidad) !== 1 ? " × " + esc(it.cantidad) : ""} · ${money(it.cantidad * it.precio)}</li>`;
+  const bloque = (titulo, items) => items.length ? `<div class="meta" style="margin-top:0.4rem;">${titulo}</div><ul style="margin:0; padding-left:1.1rem;">${items.map(renglon).join("")}</ul>` : "";
+  const esTaller = area === "taller";
+  const det = r.detalle;
+  const porFecha = (a, b) => (b.finalizadoEn || 0) - (a.finalizadoEn || 0);
+  const ordenesArea = (esTaller ? det.ordenesTaller : det.ordenesNegocio).slice().sort(porFecha);
+  const repOrdenes = esTaller ? [] : (det.repuestosOrdenes || []).slice().sort((a, b) => porFecha(a.o, b.o));
+  const ventasArea = (esTaller ? det.ventasTaller : det.ventasNegocio).slice().sort((a, b) => String(b.x.fechaISO).localeCompare(String(a.x.fechaISO)));
+  let manoObra = 0, sinClasificar = 0;
+  const cabezaOrden = (o, total) => {
+    const moto = motoPorId.get(o.motoId);
+    return `<div style="display:flex; justify-content:space-between; gap:0.6rem;"><b>Orden #${o.id} · ${esc(moto ? `${moto.marca || ""} ${moto.modelo || ""}`.trim() : "Moto")}</b><b style="white-space:nowrap;">${money(total)}</b></div>
+      <div class="meta">${esc(clientePorId.get(o.clienteId)?.nombre || "")} · ${FechaNegocio.fecha(o.finalizadoEn)}${o.mecanico ? " · " + esc(o.mecanico) : ""}</div>`;
+  };
+  // 3.17.2 (pedido 24): en «Taller» la orden de taller muestra SOLO su mano de obra; sus repuestos salen en «Negocio»
+  const tarjetasOrdenes = ordenesArea.map((o) => {
+    const d = FinanzasCalc.desglose(o.items), de = (t) => (o.items || []).filter((it) => t.includes(tipoRenglon(it)));
+    const cuerpo = esTaller
+      ? (manoObra += d.manoObra, sinClasificar += d.sinClasificar,
+         [d.manoObra + d.sinClasificar, `${bloque(`Mano de obra · ${money(d.manoObra)}`, de(["mano_obra"]))}${bloque(`Sin clasificar · ${money(d.sinClasificar)}`, de([null]))}`])
+      : [d.total, `${bloque(`Mano de obra · ${money(d.manoObra)}`, de(["mano_obra"]))}${bloque(`Repuestos · ${money(d.repuestos)}`, de(["repuesto_inventario", "repuesto_manual"]))}${bloque(`Sin clasificar · ${money(d.sinClasificar)}`, de([null]))}`];
+    return `<div class="card" style="margin-bottom:0.6rem; cursor:pointer;" data-mec-orden="${o.id}" title="Abrir la orden">${cabezaOrden(o, cuerpo[0])}${cuerpo[1]}</div>`;
+  }).join("");
+  const tarjetasRepOrdenes = repOrdenes.map(({ o, items, total }) =>
+    `<div class="card" style="margin-bottom:0.6rem; cursor:pointer;" data-mec-orden="${o.id}" data-area-rep-orden title="Abrir la orden">${cabezaOrden(o, total)}${bloque(`Repuestos · ${money(total)}`, items)}</div>`).join("");
+  const totalVentas = ventasArea.reduce((s, v) => s + v.total, 0);
+  const tarjetasVentas = ventasArea.map((v) => {
+    const titulo = v.trabajo ? "Trabajo rápido" : v.origen === "credito" ? "Crédito de mostrador" : "Venta rápida";
+    const quien = v.trabajo ? "" : (v.x.clienteNombre || clientePorId.get(v.x.clienteId)?.nombre || "");   // el trabajo rápido ya lo dice el título
+    return `<div class="card" style="margin-bottom:0.6rem;" data-area-venta>
+      <div style="display:flex; justify-content:space-between; gap:0.6rem;"><b>${titulo}${v.trabajo?.placa ? " · " + esc(v.trabajo.placa) : ""}</b><b style="white-space:nowrap;">${money(v.total)}</b></div>
+      <div class="meta">${FechaNegocio.fechaHora(v.x.fechaISO)}${quien ? " · " + esc(quien) : ""}${v.mecanico ? " · " + esc(v.mecanico) : ""}</div>
+      <ul style="margin:0.3rem 0 0; padding-left:1.1rem;">${v.items.map(renglon).join("")}</ul>
+    </div>`;
+  }).join("");
+  const resumen = esTaller
+    ? `Mano de obra de órdenes <b>${money(r.tallerOrdenes)}</b>${sinClasificar ? ` (incluye sin clasificar ${money(sinClasificar)})` : ""} · Venta rápida <b>${money(totalVentas)}</b>`
+    : `Repuestos de órdenes de taller <b>${money(r.negocioRepuestosOrdenes || 0)}</b> · Órdenes "negocio" <b>${money(r.negocioOrdenes)}</b> · Repuestos en venta rápida <b>${money(totalVentas)}</b>`;
+  document.getElementById("mecTrabajoNombre").textContent = `${esTaller ? "Taller" : "Negocio"} · ${money(esTaller ? r.taller : r.negocio)}`;
+  document.getElementById("mecTrabajoRango").textContent = desde === hasta ? dia(desde) : `${dia(desde)} – ${dia(hasta)}`;
+  document.getElementById("mecTrabajoLista").innerHTML = `
+    <p style="margin:0 0 0.7rem;" data-area-resumen>${resumen}</p>
+    ${repOrdenes.length ? `<div class="meta" style="margin:0 0 0.4rem;"><b>Repuestos de órdenes de taller</b> · ${repOrdenes.length}</div>${tarjetasRepOrdenes}` : ""}
+    ${ordenesArea.length ? `<div class="meta" style="margin:0 0 0.4rem;"><b>${esTaller ? "Mano de obra de órdenes de taller" : "Órdenes marcadas «negocio»"}</b> · ${ordenesArea.length}</div>${tarjetasOrdenes}` : ""}
+    ${ventasArea.length ? `<div class="meta" style="margin:0.6rem 0 0.4rem;"><b>${esTaller ? "Mano de obra y trabajos rápidos cobrados en venta rápida" : "Repuestos vendidos en venta rápida y crédito de mostrador"}</b> · ${ventasArea.length}</div>${tarjetasVentas}` : ""}
+    ${!ordenesArea.length && !ventasArea.length && !repOrdenes.length ? `<p class="hint">Nada en estas fechas.</p>` : ""}`;
+  enlazarOrdenesDetalle("mecTrabajoLista");
+  document.getElementById("modalMecanicoTrabajo").classList.add("active");
+}
+function enlazarOrdenesDetalle(idLista) {
+  document.querySelectorAll(`#${idLista} [data-mec-orden]`).forEach((c) => c.addEventListener("click", () => {
+    document.getElementById("modalMecanicoTrabajo").classList.remove("active");
+    showView("ordenes"); openOrder(Number(c.dataset.mecOrden));
+  }));
 }
 
 document.querySelectorAll("#finPeriodoRapido [data-periodo]").forEach(btn => {
@@ -8394,11 +8577,12 @@ document.querySelectorAll("#finPeriodoRapido [data-periodo]").forEach(btn => {
     if (btn.dataset.periodo === "rango") return; // deja los campos Desde/Hasta como estén, para editarlos a mano
     // 3.15: días empresariales de Honduras (antes UTC: de noche el «hoy» del filtro ya era mañana)
     const hoy = FechaNegocio.hoy();
-    let desde = hoy;
+    let desde = hoy, hasta = hoy;
     if (btn.dataset.periodo === "semana") desde = FechaNegocio.sumarDias(hoy, -6);
     else if (btn.dataset.periodo === "mes") desde = FechaNegocio.inicioMes();
+    else if (btn.dataset.periodo === "ayer") desde = hasta = FechaNegocio.sumarDias(hoy, -1);   // 3.17.2: el cliente revisa «lo de ayer»
     document.getElementById("finDesde").value = desde;
-    document.getElementById("finHasta").value = hoy;
+    document.getElementById("finHasta").value = hasta;
     renderFinanzas();
   });
 });
@@ -9845,7 +10029,7 @@ alHacerClicUnaVez(document.getElementById("btnForzarActualizacion"), buscarActua
    fecha e identificador, para que al restaurarlo se sepa exactamente de dónde
    salió y si el esquema es compatible. */
 
-const VERSION_APP = "3.17.1";
+const VERSION_APP = "3.17.2";
 const VERSION_RESPALDO = 2; // formato del archivo, no de la app
 
 async function armarRespaldo() {

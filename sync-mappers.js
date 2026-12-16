@@ -43,10 +43,11 @@
  *   base64 nunca sale; si ya es una ruta/URL, viaja como `foto_url`. Nunca se
  *   sobreescribe al bajar (igual que motos): subir de verdad a Storage sigue
  *   pendiente (sección 14 de la fase, fuera de alcance de SYNC-7A).
- *   `puedeEscribir(rol)`: D-4 es "solo admin" tanto para `inventario` como
- *   para `categorias_inv` — mismo campo en ambos mappers, para que app.js
- *   tenga un único lugar de donde leer la regla (ver puedeEscribirEntidadNube
- *   en app.js) en vez de hardcodear el rol en cada botón.
+ *   `puedeEscribir(rol, op)` (op = "crear" | "editar" | "borrar"): mismo campo en ambos mappers, para que
+ *   app.js tenga un único lugar de donde leer la regla (ver puedeEscribirEntidadNube en app.js) en vez de
+ *   hardcodear el rol en cada botón. D-4 era "solo admin"; desde 3.17.2 (sync-17e, pedido 23 opción A) el
+ *   cajero crea y edita productos (precio/costo de uno existente y borrar siguen siendo del admin) y crea
+ *   categorías (renombrarlas, del admin). Misma regla que las políticas de la nube.
  *
  * SYNC-7B — DINERO Y CANTIDAD
  *   · inventario.aLocal() ahora SÍ baja `cantidad`/`requiere_revision`: en modo nube el Taller ya no mueve
@@ -197,8 +198,8 @@
     categorias_inv: {
       entidad: "categorias_inv", tabla: "categorias_inv", store: "categorias_inv",
       columnas: ["nombre"], tiempos: [], fks: [],
-      // D-4 (igual que inventario, SYNC-7A): el maestro de categorías también es solo del administrador.
-      puedeEscribir: function (rol) { return rol === "admin"; },
+      // 3.17.2 (sync-17e): el cajero también CREA categorías; renombrar/borrar sigue siendo del administrador.
+      puedeEscribir: function (rol, op) { return rol === "admin" || (rol === "cajero" && op === "crear"); },
       aCloud: function (l) { return { nombre: l.nombre || "" }; },
       aLocal: function (r) { return { nombre: r.nombre }; },
     },
@@ -208,7 +209,8 @@
       entidad: "inventario", tabla: "inventario", store: "inventario",
       columnas: ["nombre", "modelo", "costo_compra", "precio_venta", "stock_minimo", "codigo_barras", "publicar_en_web", "foto_url"],
       tiempos: [], fks: [{ local: "categoriaId", cloud: "categoria_id", entidad: "categorias_inv" }],
-      puedeEscribir: function (rol) { return rol === "admin"; },
+      // 3.17.2 (sync-17e): el cajero crea y edita; borrar, solo el administrador (el precio lo cuida app.js + la guardia de la nube)
+      puedeEscribir: function (rol, op) { return rol === "admin" || (rol === "cajero" && op !== "borrar"); },
       aCloud: function (l) {
         return {
           nombre: l.nombre || "", modelo: l.modelo || null,

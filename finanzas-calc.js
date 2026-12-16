@@ -163,6 +163,19 @@
     return t;
   }
 
+  /** 3.17.2 (pedidos 19 y 21): de qué lado cae cada renglón de una venta rápida o de un crédito de mostrador. El repuesto (del
+      inventario o comprado fuera) es del NEGOCIO; la mano de obra es del TALLER. Un renglón SIN tipo y sin producto (todo lo anterior a
+      3.17.1, cuando «Cobrar servicio» se usaba también para vender cosas; y el trabajo rápido confirmado, que llega sin tipo) NO se
+      adivina: devuelve null y quien llama decide con lo que sabe de la venta (a nombre de un mecánico o nacida de un trabajo rápido =
+      trabajo; si no, se queda donde siempre estuvo). En producción (2026-12-16) eran 83 renglones viejos, L 18 291: moverlos solos al
+      taller habría cambiado las cifras pasadas sin saber qué eran. */
+  function ladoRenglonVenta(it) {
+    if (!it) return null;
+    if (it.tipo === "repuesto_inventario" || it.tipo === "repuesto_manual") return "negocio";
+    if (it.tipo === "mano_obra") return "taller";
+    return (it.inventarioUid || it.inventarioId != null || it.origenInventarioId != null) ? "negocio" : null;
+  }
+
   /** Costo de compra nuevo frente al anterior, y lo que se gana por unidad con el precio de venta de hoy (pedido 16). */
   function cambioCosto(antes, ahora, precioVenta) {
     antes = Number(antes) || 0; ahora = Number(ahora) || 0;
@@ -172,5 +185,5 @@
   }
   function costoUnitario(totalPagado, cantidad) { return Number(cantidad) > 0 && Number(totalPagado) >= 0 ? r2(Number(totalPagado) / Number(cantidad)) : null; }
 
-  global.FinanzasCalc = { desglose: desglose, cambioCosto: cambioCosto, costoUnitario: costoUnitario, cobroOrden: cobroOrden, cierre: cierre, FONDO: FONDO, clase: clase, caja: caja, porCobrar: porCobrar, entregadoSinCobrar: entregadoSinCobrar, resumenLocal: resumenLocal };
+  global.FinanzasCalc = { desglose: desglose, ladoRenglonVenta: ladoRenglonVenta, cambioCosto: cambioCosto, costoUnitario: costoUnitario, cobroOrden: cobroOrden, cierre: cierre, FONDO: FONDO, clase: clase, caja: caja, porCobrar: porCobrar, entregadoSinCobrar: entregadoSinCobrar, resumenLocal: resumenLocal };
 })(typeof window !== "undefined" ? window : this);
