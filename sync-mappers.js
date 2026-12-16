@@ -128,6 +128,23 @@
   "use strict";
 
   function esRuta(v) { return typeof v === "string" && v.length > 0 && !/^data:/i.test(v); }
+  /* 3.17.3 · PEDIDO 25: en la nube motos.km y ordenes.km_salida son ENTEROS. Un kilometraje con decimales («15000.5», posible
+     desde el teclado numérico del iPhone) hacía que la nube rechazara la moto y, con ella, la orden y todo lo que se le agregaba.
+     Siempre sube entero (redondeado), nunca negativo ni fuera del rango de la columna; lo ilegible sube como 0. */
+  function kmEntero(v) {
+    var n = Math.round(Number(v));
+    if (!isFinite(n) || n < 0) return 0;
+    return Math.min(n, 2147483647);
+  }
+  /** Para el motor (repararRechazadas): una operación rechazada que llevaba `campo` con un valor no entero → los cambios corregidos. */
+  function repararKm(campo) {
+    return function (op) {
+      var c = op && op.cambios;
+      if (!c || (op.kind !== "insert" && op.kind !== "update") || c[campo] === undefined || c[campo] === null) return null;
+      if (c[campo] === kmEntero(c[campo])) return null;
+      var r = Object.assign({}, c); r[campo] = kmEntero(c[campo]); return r;
+    };
+  }
   // Mismo criterio que build-target.js/app.js (ES_APP_MECANICOS), leído aquí de forma independiente porque
   // este script se carga ANTES que app.js: build-target.js ya corrió, así que window.ENTIMOTORS_BUILD existe.
   var esMecanico = !!(global.ENTIMOTORS_BUILD && global.ENTIMOTORS_BUILD.producto === "mecanico");
@@ -143,10 +160,11 @@
     motos: {
       entidad: "motos", tabla: "motos", store: "motos",
       columnas: ["marca", "modelo", "placa", "km", "cilindraje", "foto_path", "mantenimiento"], tiempos: [],
+      repararRechazada: repararKm("km"),
       fks: [{ local: "clienteId", cloud: "cliente_id", entidad: "clientes" }],
       aCloud: function (l) {
         return {
-          marca: l.marca || null, modelo: l.modelo || null, placa: l.placa || null, km: l.km == null ? 0 : l.km,
+          marca: l.marca || null, modelo: l.modelo || null, placa: l.placa || null, km: l.km == null ? 0 : kmEntero(l.km),
           cilindraje: l.cilindraje || null,
           foto_path: esRuta(l.foto) ? l.foto : null,
           mantenimiento: l.mantenimiento || null,
@@ -332,6 +350,7 @@
       soloServidor: ["finalizada", "anulada", "finalizadoEn", "entregadoEn", "presupuestoEstado", "aprobadoEn", "rechazadoEn", "aprobacionVia", "fotosNube", "fotosPresupuestoNube", "cobroNube"],
       columnas: ["estado", "falla", "diagnostico", "reparacion_notas", "calidad_checklist",
         "mecanico", "mecanico_id", "origen_trabajo", "km_salida", "garantia_dias"],
+      repararRechazada: repararKm("km_salida"),
       tiempos: [],
       fks: [{ local: "clienteId", cloud: "cliente_id", entidad: "clientes" }, { local: "motoId", cloud: "moto_id", entidad: "motos" }],
       aCloud: function (l) {
@@ -341,7 +360,7 @@
           calidad_checklist: l.calidadChecklist || null,
           mecanico: l.mecanico || null, mecanico_id: l.mecanicoId || null,
           origen_trabajo: l.origenTrabajo || "taller",
-          km_salida: l.kmSalida == null ? null : l.kmSalida,
+          km_salida: l.kmSalida == null ? null : kmEntero(l.kmSalida),
           garantia_dias: l.garantiaDias == null ? null : l.garantiaDias,
         };
       },

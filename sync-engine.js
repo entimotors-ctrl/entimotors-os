@@ -876,8 +876,40 @@
     /** Igual que siempre para quien ya la usa: true si salió de la lista, false si no (el motivo lo da descartarRechazadaDetalle). */
     async function descartarRechazada(seq) { return (await descartarRechazadaDetalle(seq)).ok; }
 
+    /* 3.17.3 · PEDIDO 25 · REPARAR LO QUE UNA VERSIÓN ANTERIOR ENVIÓ MAL. Un mapper puede declarar `repararRechazada(op)`: si reconoce
+       en una operación RECHAZADA un dato que la versión anterior armaba mal (p. ej. un kilometraje con decimales en una columna entera),
+       devuelve los cambios corregidos; si no, null. Esa operación vuelve a «pending» con los cambios corregidos, y también las que se
+       detuvieron SOLO porque dependían de ella (la orden de esa moto, y lo que dependía de la orden), con su mismo contenido. Nada se
+       borra ni se inventa: lo que no se reconoce queda en «Por revisar» igual que antes. Idempotente: sin rechazos reparables no hace nada. */
+    async function repararRechazadas() {
+      var ops = await bd.outbox.todos();
+      var reparados = [], n = 0;
+      for (var i = 0; i < ops.length; i++) {
+        var op = ops[i], m = mappers[op.entidad];
+        if (op.estado !== "rejected" || !m || typeof m.repararRechazada !== "function") continue;
+        var cambios = m.repararRechazada(op);
+        if (!cambios) continue;
+        await marcar(op, "pending", { cambios: cambios, error: null, intentos: 0, siguiente_en: 0, reparada: (op.reparada || 0) + 1 });
+        reparados.push(op.uid); n++;
+      }
+      // las dependientes, en cadena (la orden dependía de la moto; lo agregado a la orden, de la orden)
+      for (var vuelta = 0; reparados.length && vuelta < 10; vuelta++) {
+        var nuevos = [];
+        ops = await bd.outbox.todos();
+        for (var j = 0; j < ops.length; j++) {
+          var d = ops[j], er = d.error && typeof d.error === "object" ? d.error : null;
+          if (d.estado !== "rejected" || !er || er.clase !== "dependencia" || reparados.indexOf(d.padre) < 0) continue;
+          await marcar(d, "pending", { error: null, padre: null, intentos: 0, siguiente_en: 0, reparada: (d.reparada || 0) + 1 });
+          nuevos.push(d.uid); n++;
+        }
+        reparados = nuevos;
+      }
+      if (n) { emitir("estado", null); programarEnvio(); }
+      return { reenviadas: n };
+    }
+
     return { escribir: escribir, pull: pull, pullTodo: pullTodo, pullUno: pullUno, barrer: barrer, ajustarIntervalo: ajustarIntervalo, intervaloMs: function () { return cadaMs; }, flush: flush, sincronizar: sincronizar, encolarRpc: encolarRpc, rpcInmediato: rpcInmediato, resolverConflicto: resolverConflicto,
-      revision: revision, descartarRechazada: descartarRechazada, descartarRechazadaDetalle: descartarRechazadaDetalle, reanudar: reanudar,
+      revision: revision, repararRechazadas: repararRechazadas, descartarRechazada: descartarRechazada, descartarRechazadaDetalle: descartarRechazadaDetalle, reanudar: reanudar,
       estado: estado, arrancar: arrancar, detener: detener, onCambio: function (f) { escuchas.push(f); return function () { escuchas = escuchas.filter(function (x) { return x !== f; }); }; } };
   }
 

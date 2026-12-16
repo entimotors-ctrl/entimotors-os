@@ -838,11 +838,16 @@ async function prepararModoNube(session) {
     if (ev.tipo === "auth-requerida" && !avisoSesion) { avisoSesion = true; toast("Tu sesión caducó: vuelve a iniciar sesión para sincronizar. Lo pendiente se conserva en este dispositivo.", "off"); }
     if (ev.tipo === "cuenta-inactiva") { syncMotor?.detener(); denegarSesion("Tu cuenta está desactivada. Habla con el administrador."); return; }
     if (ev.tipo === "rechazada" && ev.datos && !["ventas_rapidas", "creditos", "caja_movimientos", "inventario", "ordenes"].includes(ev.datos.entidad)) {
-      toast(`Un cambio de «${ENTIDAD_LEGIBLE[ev.datos.entidad] || ev.datos.entidad}» no se pudo sincronizar: revísalo en ⚠ Por revisar`, "off");
+      toast(`Un cambio de «${ENTIDAD_LEGIBLE[ev.datos.entidad] || ev.datos.entidad}» no se pudo sincronizar: toca aquí para verlo en ⚠ Por revisar`, "off", abrirPorRevisar);
     }
-    if (ev.tipo === "rechazada" && ev.datos?.entidad === "ordenes" && !esMecanicoCuenta()) toast("Un cambio de una orden no se pudo sincronizar: revísalo en ⚠ Por revisar", "off");
+    if (ev.tipo === "rechazada" && ev.datos?.entidad === "ordenes" && !esMecanicoCuenta()) toast("Un cambio de una orden no se pudo sincronizar: toca aquí para verlo en ⚠ Por revisar", "off", abrirPorRevisar);
     programarChipNube();
   });
+  /* 3.17.3 · PEDIDO 25: lo que una versión anterior dejó detenido por un dato mal armado (kilometraje con decimales) se reenvía
+     corregido, con la orden y lo que dependía de ella. Lo que no se reconoce sigue en «Por revisar» como siempre. */
+  syncMotor.repararRechazadas().then((r) => {
+    if (r && r.reenviadas) { toast("Se reenviaron a la nube cambios que habían quedado detenidos (kilometraje con decimales)"); programarChipNube(); }
+  }).catch((e) => console.warn("[3.17.3] no se pudo revisar la cola detenida", e));
   // SYNC-7: autorización con PIN (D-7) — solo se arma con sesión de nube activa; las acciones que
   // la necesitan (ver PinUI.ACCIONES_CON_PIN) están apagadas fuera de modo nube (mismo criterio que
   // el resto de esta función).
@@ -2358,13 +2363,26 @@ function alHacerClicUnaVez(btn, handler) {
 /* 3.15.1 (TOAST-XSS): `msg` es TEXTO PLANO y se escapa aquí, una sola vez, para TODAS las llamadas. Antes se pintaba como HTML
    y varias llamadas metían nombres escritos por usuarios (cliente, repuesto, CSV importado, sincronizados de otro dispositivo):
    un nombre con marcado ejecutaba código en la sesión de quien viera el aviso. Nadie le pasa HTML a propósito. */
-function toast(msg, kind = "on") {
+function toast(msg, kind = "on", alTocar = null) {
   const wrap = document.getElementById("toastWrap");
   const el = document.createElement("div");
   el.className = "toast";
   el.innerHTML = `<span class="dot ${kind}"></span>${esc(msg)}`;
+  // 3.17.3 · PEDIDO 25: un aviso que lleva a algún sitio se toca para ir ahí (y dura un poco más, para alcanzar a tocarlo)
+  if (typeof alTocar === "function") {
+    el.style.cursor = "pointer"; el.setAttribute("role", "button");
+    el.addEventListener("click", () => { el.remove(); alTocar(); });
+  }
   wrap.appendChild(el);
-  setTimeout(() => el.remove(), 3400);
+  setTimeout(() => el.remove(), alTocar ? 7000 : 3400);
+}
+/* 3.17.3 · PEDIDO 25: el botón «⚠ Por revisar» vive dentro del panel de la cuenta; el aviso lleva directo a la lista. */
+const abrirPorRevisar = () => { abrirRevisionSync().catch((e) => console.warn("[3.17.3] no se pudo abrir Por revisar", e)); };
+/* 3.17.3 · PEDIDO 25: el kilometraje es un número ENTERO (en la nube, motos.km y ordenes.km_salida son enteros). Un «15000.5» del
+   teclado numérico hacía que la nube rechazara la moto y la orden quedara detenida. Se redondea; vacío, ilegible o negativo → 0. */
+function leerKm(id) {
+  const n = Math.round(Number(document.getElementById(id).value));
+  return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
 /* ---- confirmación con código de administrador para acciones que no se pueden deshacer ---- */
@@ -5038,7 +5056,7 @@ alHacerClicUnaVez(document.getElementById("btnCrearOrden"), async () => {
       marca: document.getElementById("ordenMarca").value.trim() || "—",
       modelo: document.getElementById("ordenModelo").value.trim() || "",
       placa: document.getElementById("ordenPlaca").value.trim(),
-      km: Number(document.getElementById("ordenKm").value) || 0,
+      km: leerKm("ordenKm"),
     };
     if (motoId) {
       // el cliente ya existía: aprovechamos para actualizar su km/datos con lo que se acaba de escribir
@@ -5061,7 +5079,7 @@ alHacerClicUnaVez(document.getElementById("btnCrearOrden"), async () => {
       marca: document.getElementById("ordenMarca").value.trim() || "—",
       modelo: document.getElementById("ordenModelo").value.trim() || "",
       placa: document.getElementById("ordenPlaca").value.trim(),
-      km: Number(document.getElementById("ordenKm").value) || 0,
+      km: leerKm("ordenKm"),
     });
     markDirty();
   }
@@ -5235,8 +5253,9 @@ document.getElementById("btnRetroceder").addEventListener("click", async () => {
 /* ---- km ---- */
 document.getElementById("inputKm").addEventListener("change", async (e) => {
   const o = await DB.get("ordenes", currentOrderId);
-  const valor = Number(e.target.value);
+  const valor = leerKm("inputKm");
   if (!valor) return;
+  e.target.value = valor;
   /* El mecánico anota el kilometraje EN SU ORDEN (km_salida), no en la ficha
      de la moto. La ficha del cliente es administrativa y desde 4D el servidor
      ya le niega escribir en motos; si siguiéramos guardando ahí, el campo se
@@ -5464,7 +5483,11 @@ async function guardarRenglonOrden(r, editando, ctx) {
     } else {
       let res;
       try { res = await agregarItemOrdenNube(ord, { ...r, costoUnitario: rep?.costoCompra || 0 }); }
-      catch (err) { toast("No se agregó: " + mensajeStock(err.message), "off"); return false; }
+      catch (err) {
+        const msj = mensajeStock(err.message);
+        toast("No se agregó: " + msj, "off", /depende de un registro/i.test(msj) ? abrirPorRevisar : null);
+        return false;
+      }
       await updateOrder(ordenId, x => { x.items = (x.items || []).concat([res.item]); });
       // solo si el servidor movió stock (presupuesto aprobado) hace falta bajar existencias y lo aplicado; pendiente → nada que bajar
       if (res.estado === "ok") { if (Number(res.resultado?.stock_movido) > 0) await bajarNube(["ordenes", "inventario"]); }
@@ -7309,7 +7332,7 @@ alHacerClicUnaVez(document.getElementById("btnGuardarEditarMoto"), async () => {
     modelo: document.getElementById("editMotoModelo").value.trim(),
     cilindraje: document.getElementById("editMotoCilindraje").value.trim(),
     placa: document.getElementById("editMotoPlaca").value.trim(),
-    km: Number(document.getElementById("editMotoKm").value) || 0,
+    km: leerKm("editMotoKm"),
     // solo se reemplaza la foto si se eligió una nueva
     foto: fotoFile ? await fotoLocal(fotoFile) : moto.foto,
     mantenimiento: mantFecha
@@ -7381,7 +7404,7 @@ alHacerClicUnaVez(document.getElementById("btnGuardarCliente"), async () => {
     modelo: document.getElementById("clienteModelo").value.trim(),
     cilindraje: document.getElementById("clienteCilindraje").value.trim(),
     placa: document.getElementById("clientePlaca").value.trim(),
-    km: Number(document.getElementById("clienteKm").value) || 0,
+    km: leerKm("clienteKm"),
     foto,
     mantenimiento: mantFecha ? { fecha: mantFecha, tipo: document.getElementById("clienteMantTipo").value.trim(), recordatorioEnviado: false } : null,
   });
@@ -10029,7 +10052,7 @@ alHacerClicUnaVez(document.getElementById("btnForzarActualizacion"), buscarActua
    fecha e identificador, para que al restaurarlo se sepa exactamente de dónde
    salió y si el esquema es compatible. */
 
-const VERSION_APP = "3.17.2";
+const VERSION_APP = "3.17.3";
 const VERSION_RESPALDO = 2; // formato del archivo, no de la app
 
 async function armarRespaldo() {
